@@ -140,9 +140,9 @@ class KoreanGenerationPolicyTests(unittest.TestCase):
 
         self.assertIn("반드시 한국어로만 작성", prompt)
         self.assertNotIn("언어: English", prompt)
-        self.assertIn("30~45초", prompt)
-        self.assertIn("260~380자", prompt)
-        self.assertIn("모바일 자막", prompt)
+        self.assertIn("30~40초", prompt)
+        self.assertIn("질문형", prompt)
+        self.assertIn("첫 3초", prompt)
         self.assertNotIn("45~60초", prompt)
 
     def test_general_youtube_script_prompt_targets_readable_shorts_pacing(self):
@@ -168,9 +168,9 @@ class KoreanGenerationPolicyTests(unittest.TestCase):
             youtube.generate_script()
 
         self.assertEqual(len(captured_prompts), 1)
-        self.assertIn("30~45초", captured_prompts[0])
-        self.assertIn("260~380자", captured_prompts[0])
-        self.assertIn("모바일 자막", captured_prompts[0])
+        self.assertIn("30~40초", captured_prompts[0])
+        self.assertIn("질문형", captured_prompts[0])
+        self.assertIn("답의 방향", captured_prompts[0])
         self.assertIn("6문장 이내", captured_prompts[0])
 
     def test_generate_script_rewrites_short_scripts_before_tts(self):
@@ -198,7 +198,7 @@ class KoreanGenerationPolicyTests(unittest.TestCase):
             script = youtube.generate_script()
 
         self.assertEqual(len(captured_prompts), 2)
-        self.assertIn("260~380", captured_prompts[1])
+        self.assertIn("30~40초", captured_prompts[1])
         self.assertNotEqual(script, "짧은 소식입니다.")
         self.assertGreater(len(script), 120)
 
@@ -249,7 +249,7 @@ class KoreanGenerationPolicyTests(unittest.TestCase):
         self.assertEqual(len(captured_prompts), 2)
         self.assertIn("반드시 한국어로만", captured_prompts[0])
         self.assertIn("반드시 한국어로만", captured_prompts[1])
-        self.assertIn("68자 이하", captured_prompts[0])
+        self.assertIn("110자 미만", captured_prompts[0])
 
     def test_metadata_title_is_short_enough_for_overlay(self):
         from classes.youtube_content import METADATA_TITLE_MAX_CHARS

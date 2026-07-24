@@ -17,6 +17,7 @@ class YouTubeApiUploaderTests(unittest.TestCase):
         from youtube_api.auth import (
             ANALYTICS_SCOPES,
             CHANNEL_UPLOAD_SCOPES,
+            COMMENT_SCOPES,
             DEFAULT_SCOPES,
             MANAGE_SCOPES,
             UPLOAD_SCOPES,
@@ -25,13 +26,13 @@ class YouTubeApiUploaderTests(unittest.TestCase):
 
         self.assertEqual(
             set(DEFAULT_SCOPES),
-            set(YOUTUBE_READONLY_SCOPES + ANALYTICS_SCOPES + UPLOAD_SCOPES),
+            set(YOUTUBE_READONLY_SCOPES + ANALYTICS_SCOPES + UPLOAD_SCOPES + COMMENT_SCOPES + MANAGE_SCOPES),
         )
         self.assertEqual(
             set(CHANNEL_UPLOAD_SCOPES),
             set(YOUTUBE_READONLY_SCOPES + UPLOAD_SCOPES),
         )
-        self.assertTrue(set(MANAGE_SCOPES).isdisjoint(DEFAULT_SCOPES))
+        self.assertTrue(set(CHANNEL_UPLOAD_SCOPES).issubset(DEFAULT_SCOPES))
 
     def test_build_video_body_uses_upload_metadata_and_visibility(self):
         from youtube_api.uploader import build_video_body
