@@ -82,19 +82,22 @@ def format_article_for_prompt(article: dict) -> str:
     )
 
 
-def build_shorts_script_prompt(article: dict, language: str = "Korean", sentence_length: int = 5) -> str:
-    """Builds a Korean news-briefing Shorts prompt from a ranked tech-news article."""
+def build_shorts_script_prompt(
+    article: dict,
+    language: str = "Korean",
+    sentence_length: int = 6,
+) -> str:
+    """Build a Korean news-briefing Shorts prompt from a ranked tech-news article."""
     article_block = format_article_for_prompt(article)
     question_policy = choice_question_policy(article)
     return f"""
 너는 한국어 최신 IT 뉴스 브리핑 쇼츠 작가다.
 아래 뉴스 하나를 바탕으로 {sentence_length}문장 이내의 30~40초 유튜브 쇼츠 대본을 작성하라.
 
-채널 목적:
-- 항상 최신 IT/기기/기술 소식을 빠르게 요약해서 전달한다.
-- 사용자는 트렌드를 파악하고 순수한 호기심을 채우기 위해 본다.
-- 단순 스펙 나열보다 왜 중요한지, 무엇이 바뀌는지를 설명한다.
-- 입력의 Angle Type, Hook Type, Viewer Payoff를 반영해서 첫 3초 훅과 전체 관점을 잡는다.
+채널 목표:
+- 시청자가 최신 IT/기기/기술 소식을 빠르게 이해하게 만든다.
+- 단순한 스펙 나열보다 "왜 중요한가", "무엇이 바뀌는가", "시청자에게 어떤 영향이 있는가"를 설명한다.
+- 입력의 Angle Type, Hook Type, Viewer Payoff를 반영해 첫 3초 훅과 전체 흐름을 선명하게 만든다.
 
 규칙:
 - 반드시 한국어로만 작성한다. 입력 뉴스 제목/요약이 영어여도 자연스러운 한국어 나레이션으로 번역·재구성한다.
@@ -122,6 +125,4 @@ def build_shorts_script_prompt(article: dict, language: str = "Korean", sentence
 
 뉴스 입력:
 {article_block}
-
-출력은 실제로 읽을 나레이션 대본만 반환하라.
 """.strip()
