@@ -163,6 +163,22 @@ ENTERPRISE_PRODUCT_TERMS = [
     "enterprise", "business", "commercial", "corporate", "b2b", "workplace", "office", "for teams",
     "기업용", "비즈니스용", "업무용", "상업용", "법인", "기업 고객", "기업 시장", "사무용", "오피스용",
 ]
+GENERIC_USAGE_TIP_TERMS = [
+    "how to", "tips", "usage tip", "setup guide", "troubleshooting",
+    "battery saving", "save battery", "still drains", "powered off",
+    "사용 팁", "사용법", "설정법", "문제 해결", "배터리 절약", "배터리 오래 쓰",
+    "전원을 껐는데", "전원 껐는데", "느려졌을 때", "하는 방법", "하는 법",
+]
+CONCRETE_NEWS_CHANGE_TERMS = [
+    "launch", "release", "announced", "announcement", "official", "update", "recall",
+    "certification", "mass production", "shipment", "contract", "price cut", "sale starts",
+    "출시", "공개", "발표", "공식", "업데이트", "리콜", "인증", "양산", "출하",
+    "계약", "수주", "가격 인하", "판매 시작", "사전예약",
+]
+LOW_AWARENESS_SINGLE_PRODUCT_PATTERNS = (
+    r"보급형.{0,30}터치\s*모니터",
+    r"(?:기업용|업무용|산업용|사무용).{0,30}(?:바코드\s*스캐너|터치\s*모니터|모니터)",
+)
 DEVELOPER_AUDIENCE_TERMS = AI_DEVELOPMENT_TERMS + [
     "github", "repository", "repo", "commit", "pull request", "cli", "terminal", "command line",
     "library", "framework", "benchmark", "inference", "quantization", "compression", "open source",
@@ -190,6 +206,20 @@ ENTERTAINMENT_TECH_ANGLE_TERMS = [
 GAME_NEWS_TERMS = [
     "game", "gaming", "console", "xbox", "playstation", "nintendo", "steam", "epic games",
     "게임", "게이밍", "콘솔", "엑스박스", "플레이스테이션", "닌텐도", "스팀",
+]
+GAME_SOFTWARE_RELEASE_TERMS = [
+    "game title", "online game", "mobile game", "game launch", "game release",
+    "remaster", "remastered", "mmorpg", "online fps", "pre-registration", "preregistration",
+    "게임 타이틀", "온라인 게임", "모바일 게임", "게임 출시", "게임 정식 출시",
+    "리마스터", "온라인 fps", "사전등록", "사전 등록", "정식 서비스",
+]
+GAMING_HARDWARE_TERMS = [
+    "gpu", "graphics card", "gaming pc", "gaming laptop", "gaming monitor", "gaming display",
+    "gaming keyboard", "gaming mouse", "gaming headset", "gaming controller", "game console",
+    "rtx", "radeon", "geforce", "playstation 5", "ps5", "xbox series", "nintendo switch",
+    "그래픽카드", "그래픽 카드", "게이밍 pc", "게이밍 노트북", "게이밍 모니터",
+    "게이밍 디스플레이", "게이밍 키보드", "게이밍 마우스", "게이밍 헤드셋",
+    "게임 컨트롤러", "게임 패드", "게임패드", "게임 콘솔", "게임기",
 ]
 STRATEGIC_IMPORTANCE_TERMS = [
     "first", "flagship", "mainstream", "affordable", "cheaper", "price cut", "faster", "battery", "foldable",
@@ -297,8 +327,8 @@ def is_speculative(article_or_text: dict | str, *, allow_structured_confirmation
     return not truly_affirmative
 
 
-def is_channel_scope_excluded(article_or_text: dict | str) -> bool:
-    """Hard gate for off-channel verticals; deliberately never matches bare `card`."""
+def is_game_software_release(article_or_text: dict | str) -> bool:
+    """Reject game-only launches while preserving gaming hardware releases."""
     if isinstance(article_or_text, dict):
         text = " ".join(
             str(article_or_text.get(key, "") or "")
@@ -306,18 +336,126 @@ def is_channel_scope_excluded(article_or_text: dict | str) -> bool:
         ).lower()
     else:
         text = str(article_or_text or "").lower()
+    release_terms = LAUNCH_TERMS + [
+        "pre-registration", "preregistration", "사전등록", "사전 등록", "정식 서비스",
+    ]
+    release_context = _contains_any(text, release_terms)
+    if _contains_any(text, GAME_SOFTWARE_RELEASE_TERMS) and release_context:
+        # A console/PC token can describe the platform; explicit software
+        # subjects such as a remaster must not inherit the hardware exception.
+        return True
+    if _contains_any(text, GAMING_HARDWARE_TERMS):
+        return False
+    return (
+        _contains_any(text, GAME_NEWS_TERMS)
+        and release_context
+    )
+
+
+def channel_policy_rejection_reason(article_or_text: dict | str) -> str | None:
+    """Return an auditable reason when a candidate must not enter the Shorts queue."""
+    if isinstance(article_or_text, dict):
+        text = " ".join(
+            str(article_or_text.get(key, "") or "")
+            for key in ("title", "raw_excerpt", "summary", "content", "description")
+        ).lower()
+    else:
+        text = str(article_or_text or "").lower()
+    if is_game_software_release(article_or_text):
+        return "off_channel_game_software_release"
+    audience_fit = (
+        str(article_or_text.get("audience_fit", "") or "").lower()
+        if isinstance(article_or_text, dict)
+        else ""
+    )
+    wearable_context = re.search(
+        r"(?:galaxy|apple|smart)\s*(?:watch|ring)|갤럭시\s*(?:워치|링)|애플\s*워치|스마트\s*(?:워치|링)|웨어러블",
+        text,
+        flags=re.IGNORECASE,
+    ) is not None
+    regulator_context = re.search(
+        r"\bfda\b|food\s+and\s+drug\s+administration|(?:미국\s*)?식품의약국|식품의약품안전처|식약처|\bmfds\b",
+        text,
+        flags=re.IGNORECASE,
+    ) is not None
+    if regulator_context and not wearable_context:
+        return "off_channel_medical_regulator"
+    # FDA/MFDS are valid only when tied to a consumer wearable feature.
+    policy_text = text
+    if wearable_context:
+        policy_text = re.sub(
+            r"food\s+and\s+drug\s+administration|(?:미국\s*)?식품의약국",
+            " fda ",
+            policy_text,
+            flags=re.IGNORECASE,
+        )
+        policy_text = re.sub(r"식품의약품안전처|식약처|\bmfds\b", " mfds ", policy_text)
     # Normalize punctuation into phrase separators before matching so hyphenated
     # forms cannot bypass the same exclusions as their spaced equivalents.
-    normalized_text = re.sub(r"[^0-9a-z가-힣]+", " ", text).strip()
+    normalized_text = re.sub(r"[^0-9a-z가-힣]+", " ", policy_text).strip()
+    if re.search(r"\b(?:league\s*cup|leagues?\s+cup)\b|리그스컵", normalized_text):
+        return "off_channel_sports"
+    if re.search(r"\bgalaxy\s+card\b", normalized_text):
+        return "off_channel_financial_card"
+    if re.search(r"\bmoon\s*swatch\b|문스와치", normalized_text):
+        return "off_channel_analog_watch"
+    if re.search(r"아날로그\s*시계|analog\s+watch", normalized_text) and not wearable_context:
+        return "off_channel_analog_watch"
     finance_text = normalized_text.replace("주식회사", "")
     finance_text = re.sub(r"그래픽\s*카드사", "그래픽카드회사", finance_text)
     if _contains_any(finance_text, HARD_EXCLUSION_TERMS):
-        return True
+        return "off_channel_vertical"
     if re.search(r"(?<!그래픽)(?<!메모리)(?<!가속)(?<!네트워크)카드사", finance_text):
-        return True
+        return "financial_card_company"
     # Real-estate headlines often insert project/technology wording between the
     # property type and sale term (for example, "아파트 AI 분양").
-    return bool(re.search(r"아파트.{0,40}분양", text, flags=re.DOTALL))
+    if re.search(r"아파트.{0,40}분양", text, flags=re.DOTALL):
+        return "real_estate"
+
+    strategic_industry = _contains_any(text, HIGH_PERFORMANCE_INDUSTRY_TERMS)
+    concrete_change = _contains_any(text, CONCRETE_NEWS_CHANGE_TERMS)
+    explicit_instruction = _contains_any(
+        text,
+        ["how to", "tips", "usage tip", "setup guide", "사용 팁", "사용법", "설정법", "하는 방법", "하는 법"],
+    )
+    if _contains_any(text, GENERIC_USAGE_TIP_TERMS) and (not concrete_change or explicit_instruction):
+        return "generic_usage_tip"
+
+    product_change = _contains_any(text, LAUNCH_TERMS + PRICE_AVAILABILITY_TERMS)
+    enterprise_display_context = (
+        _contains_any(text, ENTERPRISE_PRODUCT_TERMS)
+        and _contains_any(text, ["display", "oled", "screen", "디스플레이", "화면"])
+        and _contains_any(text, ["conference room", "meeting room", "signage", "회의실", "사이니지"])
+    )
+    if product_change and enterprise_display_context:
+        return "non_strategic_b2b_single_product"
+    enterprise_strategic = _contains_any(
+        text,
+        [
+            "semiconductor", "hbm", "foundry", "packaging", "gpu", "ai pc", "nvidia", "boe",
+            "supply", "supplier", "supply chain", "oled", "rtx", "blackwell", "contract",
+            "반도체", "후공정", "파운드리", "공급", "공급망", "수주", "계약", "장비", "본더",
+            "gpu", "엔비디아", "삼성디스플레이", "올레드", "컴퓨텍스",
+        ],
+    )
+    if (
+        product_change
+        and audience_fit not in {"consumer", "prosumer"}
+        and _contains_any(text, ENTERPRISE_PRODUCT_TERMS)
+        and not enterprise_strategic
+    ):
+        return "non_strategic_b2b_single_product"
+    if product_change and not strategic_industry and any(
+        re.search(pattern, text, flags=re.IGNORECASE | re.DOTALL)
+        for pattern in LOW_AWARENESS_SINGLE_PRODUCT_PATTERNS
+    ):
+        return "low_awareness_single_product"
+    return None
+
+
+def is_channel_scope_excluded(article_or_text: dict | str) -> bool:
+    """Hard gate for off-channel and repeatedly underperforming content."""
+    return channel_policy_rejection_reason(article_or_text) is not None
 
 
 def _contains_brand_alias(text: str, term: str) -> bool:
@@ -554,7 +692,7 @@ def engagement_evidence_bonus(text: str, event_type: str, source_tier: str) -> t
     if _contains_any(text, ["광고", "sponsored", "coupon", "쿠폰"]):
         return 0, []
     has_quantity = re.search(
-        r"\d[\d,.]*\s*(?:%|퍼센트|만원|원|달러|억원|조원|대|장|개|km|킬로미터|배|명|건|w|kw|mw|gw)",
+        r"\d[\d,.]*\s*(?:%|퍼센트|만원|원|달러|억달러|조달러|억원|조원|대|장|개|km|킬로미터|배|명|건|w|kw|mw|gw)",
         text,
         re.IGNORECASE,
     ) is not None
@@ -787,17 +925,20 @@ def learned_performance_weight_bonus(bucket: str, audience_fit: str, angle: dict
     return max(-8, min(bonus, 8))
 
 
-def _ranking_key(item: dict) -> tuple[int, int]:
+def _ranking_key(item: dict) -> tuple[int, int, int, int]:
     """Keep confirmed concrete changes above rumors, even at score saturation."""
     text = _text(item)
     is_rumor = is_speculative(item)
     concrete = _contains_any(text, STRATEGY_CONCRETE_TERMS)
-    strategic_production = concrete and _contains_any(text, ("semiconductor", "반도체", "hbm", "gpu"))
+    strategic_industry = _contains_any(text, ("semiconductor", "반도체", "hbm", "gpu", "foundry", "파운드리", "packaging", "패키징"))
+    evidence_bonus = int(item.get("engagement_evidence_bonus", 0) or 0)
+    policy_bonus = int(item.get("strategy_priority_bonus", 0) or 0)
+    strategic_production = strategic_industry and (concrete or evidence_bonus > 0 or policy_bonus > 0)
     concrete_foldable = _contains_any(text, ("foldable", "폴더블", "fold", "힌지")) and _contains_any(
         text, ("두께", "thickness", "hinge", "힌지", "판매 시작", "sale starts", "출시 일정")
     )
     band = 2 if is_rumor else (0 if strategic_production or concrete_foldable else 1)
-    return band, -int(item.get("shorts_score", 0) or 0)
+    return band, -int(item.get("shorts_score", 0) or 0), -evidence_bonus, -policy_bonus
 
 
 def select_portfolio_articles(articles: Iterable[dict], count: int = 5) -> list[dict]:

@@ -62,6 +62,8 @@ class YouTubeApiUploaderTests(unittest.TestCase):
     def test_upload_video_calls_youtube_videos_insert(self):
         from youtube_api import uploader
 
+        events = []
+
         class FakeMediaFileUpload:
             def __init__(self, filename, mimetype, resumable):
                 self.filename = filename
@@ -70,6 +72,7 @@ class YouTubeApiUploaderTests(unittest.TestCase):
 
         class FakeRequest:
             def execute(self):
+                events.append("execute")
                 return {"id": "abc123"}
 
         class FakeVideos:
@@ -106,9 +109,11 @@ class YouTubeApiUploaderTests(unittest.TestCase):
                     description="설명",
                     visibility="unlisted",
                     youtube_service=youtube,
+                    on_upload_started=lambda: events.append("upload_started"),
                 )
 
         kwargs = youtube.fake_videos.insert_kwargs
+        self.assertEqual(events, ["upload_started", "execute"])
         self.assertEqual(result["video_id"], "abc123")
         self.assertEqual(result["uploaded_url"], "https://youtu.be/abc123")
         self.assertEqual(kwargs["part"], "snippet,status")
@@ -153,6 +158,7 @@ class YouTubeApiUploaderTests(unittest.TestCase):
         fake_http = types.ModuleType("googleapiclient.http")
         fake_http.MediaFileUpload = FakeMediaFileUpload
 
+        upload_started = []
         with tempfile.NamedTemporaryFile(suffix=".mp4") as tmp:
             with patch.dict(
                 sys.modules,
@@ -167,7 +173,10 @@ class YouTubeApiUploaderTests(unittest.TestCase):
                         title="API 업로드 테스트",
                         youtube_service=FakeYouTube(),
                         expected_channel_id="expected-channel",
+                        on_upload_started=lambda: upload_started.append(True),
                     )
+
+        self.assertEqual(upload_started, [])
 
     def test_upload_video_requires_expected_channel_for_public_visibility(self):
         from youtube_api import uploader

@@ -51,7 +51,7 @@ class KoreanGenerationPolicyTests(unittest.TestCase):
             with self.subTest(tag=tag):
                 cleaned = clean_metadata_title(f"신제품 소식 {tag} #스마트폰 #IT뉴스", source_text="새로운 IT 제품 소식")
                 self.assertNotIn(tag, cleaned)
-                self.assertIn("#스마트폰", cleaned)
+                self.assertNotIn("#스마트폰", cleaned)
                 self.assertIn("#IT뉴스", cleaned)
 
     def test_metadata_preserves_supported_compact_hashtag_for_spaced_source_model(self):
@@ -140,7 +140,7 @@ class KoreanGenerationPolicyTests(unittest.TestCase):
 
         self.assertIn("반드시 한국어로만 작성", prompt)
         self.assertNotIn("언어: English", prompt)
-        self.assertIn("30~40초", prompt)
+        self.assertIn("32~38초", prompt)
         self.assertIn("질문형", prompt)
         self.assertIn("첫 3초", prompt)
         self.assertNotIn("45~60초", prompt)
@@ -168,7 +168,7 @@ class KoreanGenerationPolicyTests(unittest.TestCase):
             youtube.generate_script()
 
         self.assertEqual(len(captured_prompts), 1)
-        self.assertIn("30~40초", captured_prompts[0])
+        self.assertIn("32~38초", captured_prompts[0])
         self.assertIn("질문형", captured_prompts[0])
         self.assertIn("답의 방향", captured_prompts[0])
         self.assertIn("6문장 이내", captured_prompts[0])
@@ -198,7 +198,7 @@ class KoreanGenerationPolicyTests(unittest.TestCase):
             script = youtube.generate_script()
 
         self.assertEqual(len(captured_prompts), 2)
-        self.assertIn("30~40초", captured_prompts[1])
+        self.assertIn("32~38초", captured_prompts[1])
         self.assertNotEqual(script, "짧은 소식입니다.")
         self.assertGreater(len(script), 120)
 

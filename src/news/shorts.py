@@ -15,44 +15,51 @@ CONSUMER_CHOICE_TERMS = (
 )
 
 
-def choice_question_forbidden(article: dict) -> bool:
+def choice_question_allowed(article: dict) -> bool:
     text = f"{article.get('title', '')} {article.get('raw_excerpt', '')} {article.get('summary', '')}".lower()
     if article.get("audience_fit") in {"business_user", "developer", "researcher"}:
-        return True
+        return False
     if any(term in text for term in B2B_CHOICE_TERMS):
-        return True
-    consumer_choice = article.get("audience_fit") == "consumer" or any(
-        term in text for term in CONSUMER_CHOICE_TERMS
-    )
-    return not consumer_choice and any(term in text for term in GENERIC_PRODUCTION_TERMS)
+        return False
+    return any(term in text for term in CONSUMER_CHOICE_TERMS)
+
+
+def choice_question_forbidden(article: dict) -> bool:
+    return not choice_question_allowed(article)
 
 
 def choice_question_policy(article: dict) -> str:
     """Return an explicit per-article rule shared by generation and review."""
     text = f"{article.get('title', '')} {article.get('raw_excerpt', '')} {article.get('summary', '')}".lower()
-    forbidden = choice_question_forbidden(article)
-    if forbidden:
-        return "B2B·산업·공급망 기사이므로 댓글용 선택 질문을 절대 만들지 않는다."
-    allowed = article.get("audience_fit") == "consumer" or any(
-        term in text for term in CONSUMER_CHOICE_TERMS
-    )
-    if allowed:
+    if choice_question_allowed(article):
         return "소비자 선택 또는 실제 논쟁·비교 기사이므로 구체적인 선택 질문을 포함한다."
-    return "기사에 실제 선택·논쟁·비교가 없으면 선택 질문을 생략한다."
+    if article.get("audience_fit") in {"business_user", "developer", "researcher"} or any(
+        term in text for term in B2B_CHOICE_TERMS
+    ):
+        return "B2B·산업·공급망 기사이므로 댓글용 선택 질문을 절대 만들지 않는다."
+    return "기사에 실제 선택·논쟁·비교가 없으므로 댓글용 선택 질문을 만들지 않는다."
 
 
 def remove_forbidden_choice_questions(script: str, article: dict | None) -> str:
-    """Deterministically strip forced audience-choice prompts from B2B scripts."""
+    """Strip audience-choice prompts unless the article has real choice/controversy."""
     text = str(script or "")
     if not article or not choice_question_forbidden(article):
         return text
     forced_choice = re.compile(
-        r"여러분은|어느\s*(?:쪽|제품|모델|것)|어떤\s*(?:제품|모델|것)|둘\s*중|"
-        r"무엇을\s*선택|댓글|골라|고르|선택하(?:시|실|세요)",
+        r"여러분은|둘\s*중|무엇을\s*선택|댓글|골라|고르|선택하(?:시|실|세요)",
+        flags=re.IGNORECASE,
+    )
+    evaluative_choice = re.compile(
+        r"(?:어느|어떤)\s*(?:쪽|제품|모델|것).*(?:더\s*(?:좋|낫)|선호|마음에|"
+        r"사고\s*싶|구매|쓰고\s*싶|원하|골라|고르|선택)",
         flags=re.IGNORECASE,
     )
     sentences = re.findall(r"[^.!?。！？]+[.!?。！？]*", text)
-    kept = [sentence.strip() for sentence in sentences if not forced_choice.search(sentence)]
+    kept = [
+        sentence.strip()
+        for sentence in sentences
+        if not forced_choice.search(sentence) and not evaluative_choice.search(sentence)
+    ]
     return " ".join(kept).strip()
 
 
@@ -92,7 +99,7 @@ def build_shorts_script_prompt(
     question_policy = choice_question_policy(article)
     return f"""
 너는 한국어 최신 IT 뉴스 브리핑 쇼츠 작가다.
-아래 뉴스 하나를 바탕으로 {sentence_length}문장 이내의 30~40초 유튜브 쇼츠 대본을 작성하라.
+아래 뉴스 하나를 바탕으로 {sentence_length}문장 이내의 32~38초 유튜브 쇼츠 대본을 작성하라.
 
 채널 목표:
 - 시청자가 최신 IT/기기/기술 소식을 빠르게 이해하게 만든다.
@@ -102,9 +109,9 @@ def build_shorts_script_prompt(
 규칙:
 - 반드시 한국어로만 작성한다. 입력 뉴스 제목/요약이 영어여도 자연스러운 한국어 나레이션으로 번역·재구성한다.
 - 최신 IT 뉴스 브리핑 톤으로 작성한다.
-- 첫 문장은 뉴스 제목 반복이 아니라 질문형 훅으로 시작하고, 같은 첫 문장 안에서 답의 방향을 즉시 예고한다. 질문만 던지고 답을 미루지 않는다.
-- 질문형 훅과 답의 방향 예고가 보통 말하기 속도 기준 첫 3초 안에 들리도록 짧고 구체적으로 쓴다.
-- 전체 흐름은 사실 → 의미 → 시청자 선택 순서로 구성하고, 중간에는 “그래서 왜 중요하냐면”에 해당하는 맥락을 반드시 한 문장 포함한다.
+- 첫 문장은 뉴스 제목 반복이 아니라 짧은 질문형 훅으로 시작하되, 같은 문장 안에서 결론이나 핵심 수치를 먼저 제시한다. 질문만 던지고 답을 미루지 않는다.
+- 질문형 훅과 결론·답의 방향이 보통 말하기 속도 기준 첫 3초 안에 들리도록 짧고 구체적으로 쓴다.
+- 전체 흐름은 결론·핵심 변화를 먼저 제시한 뒤, 근거 사실 → 의미 → 시청자 선택 순서로 구성하고, 중간에는 “그래서 왜 중요하냐면”에 해당하는 맥락을 반드시 한 문장 포함한다.
 - 저장 유도 금지.
 - 시리즈화 금지.
 - 기사별 선택 질문 정책: {question_policy}

@@ -84,9 +84,19 @@ def _normalize_hermes_model(model_name: str | None) -> str:
 def _clean_hermes_cli_stdout(stdout: str) -> str:
     """Remove Hermes CLI diagnostic warnings from text-generation output."""
     lines = []
+    in_deprecation_block = False
     for line in str(stdout or "").splitlines():
         stripped = line.strip()
+        if stripped.startswith("⚠ Deprecated .env settings detected:"):
+            in_deprecation_block = True
+            continue
+        if in_deprecation_block:
+            if not stripped:
+                in_deprecation_block = False
+            continue
         if stripped.startswith("Warning: Unknown toolsets:"):
+            continue
+        if stripped.startswith("session_id:"):
             continue
         lines.append(line)
     return "\n".join(lines).strip()

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,7 @@ from news.ranker import (  # noqa: E402
     _contains_any,
     classify_event,
     is_channel_scope_excluded,
+    is_speculative,
     select_portfolio_articles,
 )
 
@@ -209,6 +212,23 @@ def _article_event_type(article: Any) -> str:
     return classify_event(data, _article_text(article))
 
 
+def _is_distant_future_product_roadmap(text: str) -> bool:
+    current_year = datetime.now(timezone.utc).year
+    years = [
+        int(value)
+        for value in re.findall(r"(?<!\d)(20\d{2})(?:\s*년)?", text)
+    ]
+    if not any(year >= current_year + 2 for year in years):
+        return False
+    return _contains_any(
+        text,
+        [
+            "이후", "향후", "계획", "로드맵", "예정", "전망",
+            "after", "roadmap", "planned", "expected", "targeting", "later",
+        ],
+    )
+
+
 def matches_requested_topic(article: Any, topic: str) -> bool:
     """Return whether an article matches a scheduled specialty topic."""
     normalized = topic.strip().lower()
@@ -219,8 +239,23 @@ def matches_requested_topic(article: Any, topic: str) -> bool:
             "SHORTS_JOB_TOPIC must be empty/any or product_launch"
         )
 
+    published_at = _article_get(article, "published_at", None)
+    if published_at:
+        try:
+            published = published_at if isinstance(published_at, datetime) else datetime.fromisoformat(
+                str(published_at).replace("Z", "+00:00")
+            )
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - published.astimezone(timezone.utc) > timedelta(days=14):
+                return False
+        except (TypeError, ValueError):
+            pass
+
     text = _article_text(article)
     event_type = _article_event_type(article)
+    if _is_distant_future_product_roadmap(text):
+        return False
     product_terms = [
         "smartphone", "phone", "iphone", "galaxy", "laptop", "notebook", "pc", "computer",
         "keyboard", "mouse", "headset", "headphone", "earbuds", "wearable", "smartwatch",
@@ -228,7 +263,7 @@ def matches_requested_topic(article: Any, topic: str) -> bool:
         "semiconductor", "hbm", "memory", "ssd", "server", "router", "camera", "device",
         "스마트폰", "아이폰", "갤럭시", "노트북", "컴퓨터", "키보드", "마우스", "헤드셋",
         "헤드폰", "이어폰", "웨어러블", "스마트워치", "디스플레이", "그래픽카드", "그래픽 카드",
-        "프로세서", "반도체", "메모리", "서버", "공유기", "카메라", "제품",
+        "프로세서", "반도체", "메모리", "서버", "공유기", "카메라",
         "ryzen", "radeon", "rtx", "geforce", "snapdragon", "exynos",
     ]
     evidence_terms = [
@@ -246,10 +281,20 @@ def matches_requested_topic(article: Any, topic: str) -> bool:
         "stock", "trading", "prediction market", "exchange", "fund",
         "driver", "firmware", "benchmark", "vulnerability", "security advisory", "advisory",
         "review", "hands-on", "test result", "durability test", "stress test", "report",
+        "mobile game", "game launch", "app store", "galaxy store", "one store",
+        "coupon", "giveaway", "free theme", "free offer", "promotional tie-in", "reward campaign",
         "드라이버", "펌웨어", "벤치마크", "취약점", "보안 권고", "권고문", "리뷰", "사용기",
-        "테스트 결과", "내구성 테스트", "성능 테스트", "보고서",
+        "테스트 결과", "내구성 테스트", "성능 테스트", "보고서", "모바일 게임", "게임 출시",
+        "원스토어", "갤럭시 스토어", "앱스토어", "앱 스토어", "쿠폰", "무상 제공", "무료 제공", "무료 테마",
+        "테마 제공", "프로모션", "리워드 캠페인",
     ]
     padded_text = f" {text} "
+    market_metric_terms = [
+        "shipment volume", "shipments declined", "shipments fell", "shipments dropped",
+        "market share", "출하량", "출하 감소", "출하 증가율", "시장 점유율", "점유율",
+    ]
+    if _contains_any(text, market_metric_terms):
+        return False
     if _contains_any(text, blocked_terms) or any(
         f" {word} " in padded_text for word in ("test", "tests")
     ):
@@ -284,9 +329,19 @@ def _collect_articles_for_topic(limit: int, topic: str) -> list[Any]:
 
 
 def _select_final_candidate(candidates: list[dict[str, Any]], topic: str) -> Any | None:
-    """Apply slot-specific ordering at the final decision point."""
+    """Apply slot-specific fail-closed filtering and ordering at final selection."""
     if _is_product_launch_topic(topic):
-        ordered = rank_product_slot_articles(candidates)
+        eligible = []
+        for candidate in candidates:
+            text = _article_text(candidate)
+            if is_speculative(text, allow_structured_confirmation=False) or "소문" in text:
+                print(
+                    f"SKIP_FINAL_PRODUCT_SPECULATIVE|title={_article_get(candidate, 'title', '')}",
+                    flush=True,
+                )
+                continue
+            eligible.append(candidate)
+        ordered = rank_product_slot_articles(eligible)
         return ordered[0] if ordered else None
     selected = select_portfolio_articles(candidates, count=1)
     return selected[0] if selected else None

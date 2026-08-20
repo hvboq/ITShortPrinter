@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ from news.duplicate_guard import (  # noqa: E402
     active_history_items,
     canonicalize_url,
     duplicate_reason,
+    file_lock,
     is_stale_pending_upload,
     load_history,
     titles_similar,
@@ -20,6 +22,105 @@ from news.duplicate_guard import (  # noqa: E402
 
 
 class DuplicateGuardTests(unittest.TestCase):
+    def test_observed_channel_semantic_duplicates_are_blocked(self):
+        now = 2_000_000_000.0
+        duplicate_pairs = [
+            (
+                {
+                    "article_title": "추억의 탈착식 배터리폰, 다시 주목…왜?",
+                    "title": "사라진 탈착식 배터리폰, 왜 다시 주목받나?",
+                },
+                {
+                    "article_title": "Why smartphone makers stopped using removable batteries, and why they",
+                    "title": "스마트폰 교체형 배터리, 왜 사라졌고 유럽연합 새 법으로 돌아오나",
+                },
+            ),
+            (
+                {
+                    "article_title": "삼성 AI 안경, 아이폰도 연동…갤럭시 생태계로 차별화",
+                    "title": "삼성 인공지능 안경 연내 출시",
+                },
+                {
+                    "article_title": '삼성전자 "AI 글래스, 스마트폰 경험 확장에 초점"',
+                    "title": "삼성전자 연내 인공지능 안경 출시 예고",
+                },
+            ),
+            (
+                {
+                    "article_title": "비싼 GPU 대신 쓰세요… 삼성SDS, 서비스형 NPU 출시",
+                    "title": "삼성SDS가 서비스형 NPU를 내놨다",
+                },
+                {
+                    "article_title": "삼성SDS, 국산 NPU 탑재 NPUaaS 본격 출시",
+                    "title": "삼성SDS 국산 NPU 탑재 NPUaaS 출시",
+                },
+            ),
+            (
+                {
+                    "article_title": "애플 인텔리전스, 중국 규제 문턱 넘었다…출시 임박",
+                    "title": "중국 규제 문턱 넘은 애플 인텔리전스 현지 출시",
+                },
+                {
+                    "article_title": "애플 인텔리전스, 중국 출시 초읽기…알리바바·바이두와 손잡는다",
+                    "title": "애플 인텔리전스 중국 출시 임박",
+                },
+            ),
+            (
+                {
+                    "article_title": "Samsung Introduces Flex Titanium Technology To Advance Foldable Displays",
+                    "title": "삼성 플렉스 티타늄 폴더블 디스플레이 기술 공개",
+                },
+                {
+                    "article_title": "Samsung’s new foldable display is harder to crease and damage",
+                    "title": "삼성 새 폴더블 디스플레이 주름과 손상에 더 강해졌다",
+                },
+            ),
+            (
+                {
+                    "article_title": "삼성전자 갤럭시 Z 폴드8·플립8·워치9 사전 판매 시작",
+                    "title": "갤럭시 신제품 5종 사전 판매 시작",
+                },
+                {
+                    "article_title": "미국보다 20% 싸다…갤럭시 Z8·워치 사전판매",
+                    "title": "갤럭시 Z8·워치 국내 사전판매 시작",
+                },
+            ),
+        ]
+
+        for candidate, previous in duplicate_pairs:
+            with self.subTest(candidate=candidate["article_title"]):
+                previous = dict(previous, uploaded_at_unix=now - 60)
+                self.assertIsNotNone(duplicate_reason(candidate, [previous], now=now))
+
+    def test_semantic_dedupe_allows_materially_new_follow_up_facts(self):
+        now = 2_000_000_000.0
+        follow_ups = [
+            (
+                "Galaxy Z8 preorder sales reach 1.44 million, a new record",
+                "Samsung Galaxy Z8 pre-orders begin",
+            ),
+            (
+                "갤럭시 Z 폴드8 사전판매 144만대 역대 최다",
+                "갤럭시 Z 폴드8 사전판매 시작",
+            ),
+            (
+                "Samsung Flex Titanium survives an independent 500,000-fold durability test",
+                "Samsung introduces Flex Titanium foldable display technology",
+            ),
+            (
+                "Galaxy Z8 official Korean price confirmed at 1.8 million won",
+                "Samsung unveils Galaxy Z8 design",
+            ),
+        ]
+
+        for candidate_title, previous_title in follow_ups:
+            with self.subTest(candidate=candidate_title):
+                self.assertIsNone(duplicate_reason(
+                    {"article_title": candidate_title},
+                    [{"article_title": previous_title, "uploaded_at_unix": now - 60}],
+                    now=now,
+                ))
+
     def test_semantic_topic_duplicates_only_block_within_72_hours(self):
         now = 2_000_000_000.0
         candidate = {
@@ -164,6 +265,168 @@ class DuplicateGuardTests(unittest.TestCase):
             self.assertEqual(load_history(path), [{"article_url": "https://example.com/story"}])
         finally:
             path.unlink(missing_ok=True)
+
+    def test_exact_top_level_article_title_match_overrides_conflicting_nested_titles(self):
+        now = 2_000_000_000.0
+        shared_title = "Samsung launches Galaxy S27 Ultra"
+        candidate = {
+            "article_title": shared_title,
+            "article": {"article_title": "Samsung launches Galaxy S28 Ultra"},
+        }
+        previous = {
+            "article_title": shared_title,
+            "article": {"article_title": "Samsung launches Galaxy S26 Ultra"},
+            "uploaded_at_unix": now - 60,
+        }
+
+        self.assertEqual(
+            duplicate_reason(candidate, [previous], now=now),
+            "title_similarity",
+        )
+
+    def test_highly_similar_top_level_article_titles_override_conflicting_nested_titles(self):
+        now = 2_000_000_000.0
+        candidate = {
+            "article_title": "Samsung launches Galaxy S27 Ultra in Korea",
+            "article": {"article_title": "Samsung launches Galaxy S28 Ultra"},
+        }
+        previous = {
+            "article_title": "Samsung launches the Galaxy S27 Ultra in Korea",
+            "article": {"article_title": "Samsung launches Galaxy S26 Ultra"},
+            "uploaded_at_unix": now - 60,
+        }
+
+        self.assertEqual(
+            duplicate_reason(candidate, [previous], now=now),
+            "title_similarity",
+        )
+
+    def test_material_fact_or_generation_conflict_dominates_generic_generated_title(self):
+        now = 2_000_000_000.0
+        cases = [
+            (
+                {"article_title": "Galaxy Z8 official price confirmed at 1,799 dollars", "title": "Galaxy Z8 update"},
+                {"article_title": "Samsung launches Galaxy Z8", "title": "Galaxy Z8 update", "uploaded_at_unix": now - 60},
+            ),
+            (
+                {"article_title": "Samsung launches Galaxy S27", "title": "Galaxy launch news"},
+                {"article_title": "Samsung launches Galaxy S26", "title": "Galaxy launch news", "uploaded_at_unix": now - 60},
+            ),
+            (
+                {"article_title": "Acme X1 receives FDA certification", "title": "Acme X1 update"},
+                {"article_title": "Acme launches X1 smartphone", "title": "Acme X1 update", "uploaded_at_unix": now - 60},
+            ),
+        ]
+        for candidate, existing in cases:
+            with self.subTest(candidate=candidate["article_title"]):
+                self.assertIsNone(duplicate_reason(candidate, [existing], now=now))
+
+    def test_unknown_suppliers_are_not_merged_by_generic_technology_tokens(self):
+        now = 2_000_000_000.0
+        self.assertIsNone(duplicate_reason(
+            {"article_title": "Acme launches NPU as a service for GPU servers"},
+            [{"article_title": "Nova launches NPU as a service for GPU servers", "uploaded_at_unix": now - 60}],
+            now=now,
+        ))
+
+    def test_unknown_suppliers_with_intervening_models_are_not_merged(self):
+        now = 2_000_000_000.0
+        self.assertIsNone(duplicate_reason(
+            {"article_title": "Acme X1 launches NPU service for GPU servers"},
+            [{"article_title": "Nova X1 launches NPU service for GPU servers", "uploaded_at_unix": now - 60}],
+            now=now,
+        ))
+
+    def test_fold_and_a_series_generation_conflicts_override_generic_metadata(self):
+        now = 2_000_000_000.0
+        cases = [
+            ("Samsung Galaxy Z Fold9 launches", "Samsung Galaxy Z Fold8 launches"),
+            ("Samsung Galaxy A38 launches", "Samsung Galaxy A37 launches"),
+        ]
+        for candidate_source, existing_source in cases:
+            with self.subTest(candidate=candidate_source):
+                self.assertIsNone(duplicate_reason(
+                    {"article_title": candidate_source, "title": "Samsung Galaxy launch"},
+                    [{"article_title": existing_source, "title": "Samsung Galaxy launch", "uploaded_at_unix": now - 60}],
+                    now=now,
+                ))
+
+    def test_negated_awaiting_rumored_or_unconfirmed_material_events_still_dedupe(self):
+        now = 2_000_000_000.0
+        candidate_titles = (
+            "Acme X1 has not received FDA approval",
+            "Acme X1 is awaiting FDA certification",
+            "Rumored FDA approval for Acme X1 remains unconfirmed",
+            "FDA approval rumor for Acme X1",
+            "Acme X1 recall remains unconfirmed",
+            "Acme X1 FDA 승인 대기 중",
+            "Acme X1 리콜설은 아직 미확인",
+        )
+        previous = {
+            "article_title": "Acme launches X1 smartphone",
+            "title": "Acme X1 update",
+            "uploaded_at_unix": now - 60,
+        }
+
+        for candidate_title in candidate_titles:
+            with self.subTest(candidate=candidate_title):
+                self.assertEqual(
+                    duplicate_reason(
+                        {"article_title": candidate_title, "title": "Acme X1 update"},
+                        [previous],
+                        now=now,
+                    ),
+                    "title_similarity",
+                )
+
+    def test_common_korean_material_event_negations_still_dedupe(self):
+        now = 2_000_000_000.0
+        candidate_titles = (
+            "Acme X1 FDA 승인을 안 받았다",
+            "Acme X1 FDA 승인 아님",
+            "Acme X1 리콜이 아니다",
+            "Acme X1 리콜 사실 없음",
+        )
+        previous = {
+            "article_title": "Acme launches X1 smartphone",
+            "title": "Acme X1 update",
+            "uploaded_at_unix": now - 60,
+        }
+
+        for candidate_title in candidate_titles:
+            with self.subTest(candidate=candidate_title):
+                self.assertEqual(
+                    duplicate_reason(
+                        {"article_title": candidate_title, "title": "Acme X1 update"},
+                        [previous],
+                        now=now,
+                    ),
+                    "title_similarity",
+                )
+
+    def test_english_approval_is_materially_new_after_launch(self):
+        now = 2_000_000_000.0
+        self.assertIsNone(duplicate_reason(
+            {"article_title": "Acme X1 receives FDA approval", "title": "Acme X1 update"},
+            [{"article_title": "Acme launches X1 smartphone", "title": "Acme X1 update", "uploaded_at_unix": now - 60}],
+            now=now,
+        ))
+
+    def test_recall_is_materially_new_after_launch(self):
+        now = 2_000_000_000.0
+        self.assertIsNone(duplicate_reason(
+            {"article_title": "Acme X1 smartphone recalled over battery defect"},
+            [{"article_title": "Acme launches X1 smartphone with larger battery", "uploaded_at_unix": now - 60}],
+            now=now,
+        ))
+
+    def test_file_lock_does_not_delete_a_replaced_owner_marker(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = Path(tmpdir) / "ledger.lock"
+            with file_lock(lock_path):
+                lock_path.write_text("replacement-owner", encoding="utf-8")
+            self.assertTrue(lock_path.exists())
+            self.assertEqual(lock_path.read_text(encoding="utf-8"), "replacement-owner")
 
 
 if __name__ == "__main__":

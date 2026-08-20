@@ -68,6 +68,45 @@ def clean_generated_korean_text(text: str) -> str:
     return text
 
 
+def clean_grounded_hashtags(text: str, source_text: str | list | tuple = "") -> str:
+    """Remove non-editorial hashtags that are not grounded in source evidence."""
+    if isinstance(source_text, (list, tuple)):
+        sources = [str(value or "").casefold() for value in source_text]
+    else:
+        sources = [str(source_text or "").casefold()]
+
+    editorial_tags = {"it뉴스", "기술뉴스", "테크뉴스", "뉴스", "쇼츠", "shorts"}
+
+    def remove_unsupported_hashtag(match: re.Match) -> str:
+        candidate = match.group(1)
+        unicode_digits = [char for char in candidate if char.isdigit() and char not in "0123456789"]
+        if unicode_digits:
+            grounded = any(
+                re.search(rf"(?<!\w){re.escape(candidate.casefold())}(?!\w)", source)
+                for source in sources
+            )
+            return match.group(0) if grounded else ""
+        compact = re.sub(r"[^0-9a-z가-힣]", "", candidate.casefold())
+        if not compact:
+            return ""
+        if compact in editorial_tags:
+            return match.group(0)
+        separator = r"[^0-9a-z가-힣]*"
+        source_pattern = separator.join(re.escape(char) for char in compact)
+        grounded = any(
+            re.search(
+                rf"(?<![0-9a-z가-힣]){source_pattern}(?![0-9a-z가-힣])",
+                source,
+                flags=re.IGNORECASE,
+            )
+            for source in sources
+        )
+        return match.group(0) if grounded else ""
+
+    cleaned = re.sub(r"#([^\s#]+)", remove_unsupported_hashtag, str(text or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def clean_metadata_title(title: str, source_text: str | list | tuple = "") -> str:
     """Normalize title text used for upload metadata and persistent overlays."""
     title = clean_generated_korean_text(title)
@@ -87,41 +126,16 @@ def clean_metadata_title(title: str, source_text: str | list | tuple = "") -> st
     }
     for old, new in hype_replacements.items():
         title = title.replace(old, new)
-    if isinstance(source_text, (list, tuple)):
-        sources = [str(value or "").casefold() for value in source_text]
-    else:
-        sources = [str(source_text or "").casefold()]
-
-    def remove_unsupported_digit_hashtag(match: re.Match) -> str:
-        candidate = match.group(1)
-        digit_chars = [char for char in candidate if char.isdigit()]
-        if not digit_chars:
-            return match.group(0)
-        if any(char not in "0123456789" for char in digit_chars):
-            grounded = any(
-                re.search(rf"(?<!\w){re.escape(candidate.casefold())}(?!\w)", source)
-                for source in sources
-            )
-            return match.group(0) if grounded else ""
-        tag = re.sub(r"[^0-9a-z가-힣]", "", candidate.casefold())
-        separator = r"[^0-9a-z가-힣]*"
-        source_pattern = separator.join(re.escape(char) for char in tag)
-        grounded = any(
-            re.search(
-                rf"(?<![0-9a-z가-힣]){source_pattern}(?![0-9a-z가-힣])",
-                source,
-                flags=re.IGNORECASE,
-            )
-            for source in sources
-        )
-        return match.group(0) if grounded else ""
-
-    title = re.sub(r"#([^\s#]+)", remove_unsupported_digit_hashtag, title)
-    title = re.sub(r"\s+", " ", title).strip()
+    title = clean_grounded_hashtags(title, source_text)
     title = re.sub(r"\s+([!?])", r"\1", title)
     title = re.sub(r"\s+", " ", title).strip(" -|")
     if len(title) > METADATA_TITLE_MAX_CHARS:
-        title = title[: METADATA_TITLE_MAX_CHARS - 3].rstrip(" .,!?:;~-|") + "..."
+        clipped = title[: METADATA_TITLE_MAX_CHARS - 3]
+        if re.search(r"#\S*$", clipped) and not title[len(clipped):].startswith(" "):
+            clipped = re.sub(r"\s*#\S*$", "", clipped)
+        clipped = clipped.rstrip(" .,!?:;~-|")
+        title = clipped + "..."
+        title = clean_grounded_hashtags(title, source_text)
     return title or "오늘의 IT 핵심 뉴스"
 
 

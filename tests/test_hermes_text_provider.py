@@ -77,6 +77,33 @@ class HermesTextProviderTests(unittest.TestCase):
         self.assertEqual(result, "씽크패드 P1 9세대 공개")
         self.assertNotIn("Unknown toolsets", result)
 
+    def test_hermes_cli_command_strips_macos_deprecation_block_and_session_id(self):
+        import llm_provider
+
+        completed = type(
+            "Completed",
+            (),
+            {
+                "returncode": 0,
+                "stdout": (
+                    "⚠ Deprecated .env settings detected:\n"
+                    "  ⚠ TERMINAL_CWD=/Users/user found in .env — this is deprecated.\n"
+                    "  Move to config.yaml instead: terminal.cwd\n"
+                    "  Then remove the old entries from ~/.hermes/.env\n\n"
+                    "session_id: 20260820_211809_3e45cd\n"
+                    "씽크패드 P1 9세대 공개\n"
+                ),
+                "stderr": "",
+            },
+        )()
+
+        with patch("llm_provider.subprocess.run", return_value=completed):
+            result = llm_provider._run_hermes_chat("제목 생성", model_name="gpt-5.6-sol")
+
+        self.assertEqual(result, "씽크패드 P1 9세대 공개")
+        self.assertNotIn("TERMINAL_CWD", result)
+        self.assertNotIn("session_id:", result)
+
     def test_text_provider_defaults_can_be_configured_to_hermes(self):
         import config
 

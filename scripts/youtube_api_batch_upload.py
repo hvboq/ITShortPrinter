@@ -16,6 +16,7 @@ from news.duplicate_guard import (
     load_history,
     write_history,
 )
+from news.ranker import channel_policy_rejection_reason
 from project_paths import project_root
 from youtube_api.uploader import clean_description, clean_title, upload_video, validate_visibility
 
@@ -44,6 +45,17 @@ def _item_rank(item: dict, fallback: int) -> int:
         return fallback
 
 
+def load_upload_history_strict() -> list[dict]:
+    """Load upload history fail-closed when an existing ledger is corrupt."""
+    try:
+        data = load_history(UPLOAD_HISTORY)
+    except ValueError as exc:
+        raise RuntimeError(f"upload history is unreadable: {UPLOAD_HISTORY}") from exc
+    if not all(isinstance(item, dict) for item in data):
+        raise RuntimeError(f"upload history has an invalid schema: {UPLOAD_HISTORY}")
+    return data
+
+
 def build_upload_description(base_description: str, article_url: str | None) -> str:
     """Return a YouTube-safe description with the source article URL preserved.
 
@@ -70,7 +82,7 @@ def build_upload_description(base_description: str, article_url: str | None) -> 
 
 def append_upload_history(entry: dict) -> None:
     with file_lock(UPLOAD_HISTORY_LOCK):
-        history = load_history(UPLOAD_HISTORY)
+        history = load_upload_history_strict()
         if duplicate_reason(entry, history):
             return
         history.append(entry)
@@ -95,7 +107,7 @@ def reserve_upload_item(item: dict, title: str) -> str | None:
         "reservation_key": reservation_key,
     }
     with file_lock(UPLOAD_HISTORY_LOCK):
-        history = active_history_items(load_history(UPLOAD_HISTORY))
+        history = active_history_items(load_upload_history_strict())
         reason = duplicate_reason(item, history)
         if reason:
             return reason
@@ -104,10 +116,28 @@ def reserve_upload_item(item: dict, title: str) -> str | None:
     return None
 
 
+def persist_upload_started(item: dict) -> None:
+    """Durably cross the irreversible-request boundary before API execution."""
+    reservation_key = _reservation_key(item)
+    with file_lock(UPLOAD_HISTORY_LOCK):
+        history = load_upload_history_strict()
+        for idx, existing in enumerate(history):
+            if isinstance(existing, dict) and existing.get("reservation_key") == reservation_key:
+                started = dict(existing)
+                started.update({
+                    "upload_status": "upload_started",
+                    "upload_started_at_unix": time.time(),
+                })
+                history[idx] = started
+                write_history(UPLOAD_HISTORY, history)
+                return
+    raise RuntimeError("Upload reservation disappeared before request start")
+
+
 def finalize_upload_reservation(item: dict, result: dict) -> None:
     reservation_key = _reservation_key(item)
     with file_lock(UPLOAD_HISTORY_LOCK):
-        history = load_history(UPLOAD_HISTORY)
+        history = load_upload_history_strict()
         replaced = False
         for idx, existing in enumerate(history):
             if isinstance(existing, dict) and existing.get("reservation_key") == reservation_key:
@@ -124,10 +154,125 @@ def clear_upload_reservation(item: dict) -> None:
     with file_lock(UPLOAD_HISTORY_LOCK):
         history = [
             existing
-            for existing in load_history(UPLOAD_HISTORY)
+            for existing in load_upload_history_strict()
             if not (isinstance(existing, dict) and existing.get("reservation_key") == reservation_key)
         ]
         write_history(UPLOAD_HISTORY, history)
+
+
+def retain_unknown_upload_outcome(item: dict, error: BaseException) -> None:
+    """Persist an ambiguous API outcome so it cannot be retried automatically."""
+    reservation_key = _reservation_key(item)
+    with file_lock(UPLOAD_HISTORY_LOCK):
+        history = load_upload_history_strict()
+        for idx, existing in enumerate(history):
+            if isinstance(existing, dict) and existing.get("reservation_key") == reservation_key:
+                unknown = dict(existing)
+                unknown.update({
+                    "upload_status": "unknown_upload_outcome",
+                    "unknown_outcome_at_unix": time.time(),
+                    "upload_error_type": type(error).__name__,
+                    "upload_error": str(error)[:500],
+                })
+                history[idx] = unknown
+                break
+        else:
+            metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            history.append({
+                "article_title": item.get("article_title") or item.get("title"),
+                "article_url": item.get("article_url"),
+                "title": metadata.get("title") or item.get("title"),
+                "reservation_key": reservation_key,
+                "upload_status": "unknown_upload_outcome",
+                "unknown_outcome_at_unix": time.time(),
+                "upload_error_type": type(error).__name__,
+                "upload_error": str(error)[:500],
+            })
+        write_history(UPLOAD_HISTORY, history)
+
+
+def _require_upload_receipt(uploaded: object) -> dict:
+    if not isinstance(uploaded, dict):
+        raise ValueError("YouTube upload returned a non-object response")
+    required = ("title", "description", "visibility", "video_id", "uploaded_url")
+    for key in required:
+        if key not in uploaded:
+            raise KeyError(key)
+        if not isinstance(uploaded[key], str):
+            raise ValueError(f"YouTube upload response has an invalid {key}")
+        if key != "description" and not uploaded[key].strip():
+            raise ValueError(f"YouTube upload response has an invalid {key}")
+    return uploaded
+
+
+def _manifest_policy_article(item: dict) -> dict:
+    article = dict(item.get("article") or {}) if isinstance(item.get("article"), dict) else {}
+    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+
+    def evidence(*values: object) -> str:
+        return " ".join(str(value).strip() for value in values if str(value or "").strip())
+
+    fallbacks = {
+        "title": evidence(item.get("article_title"), metadata.get("title"), item.get("title")),
+        "raw_excerpt": evidence(item.get("raw_excerpt"), item.get("summary")),
+        "description": evidence(metadata.get("description"), item.get("description")),
+        "content": evidence(item.get("script")),
+        "audience_fit": evidence(item.get("audience_fit")),
+    }
+    for key, fallback in fallbacks.items():
+        article[key] = evidence(article.get(key), fallback)
+    return article
+
+
+def _manifest_policy_evidence_groups(item: dict) -> list[dict]:
+    """Keep each evidence field independent, plus aggregate fail-closed checks."""
+    groups: list[dict] = []
+
+    def add_field(field: str, value: object) -> None:
+        text = str(value or "").strip()
+        if text:
+            groups.append({field: text})
+
+    nested = item.get("article")
+    if isinstance(nested, dict):
+        for source_key, policy_key in (
+            ("article_title", "title"),
+            ("title", "title"),
+            ("raw_excerpt", "raw_excerpt"),
+            ("summary", "summary"),
+            ("content", "content"),
+            ("description", "description"),
+        ):
+            add_field(policy_key, nested.get(source_key))
+        groups.append(dict(nested))
+
+    for source_key, policy_key in (
+        ("article_title", "title"),
+        ("title", "title"),
+        ("raw_excerpt", "raw_excerpt"),
+        ("summary", "summary"),
+        ("description", "description"),
+        ("script", "content"),
+    ):
+        add_field(policy_key, item.get(source_key))
+
+    metadata = item.get("metadata")
+    if isinstance(metadata, dict):
+        add_field("title", metadata.get("title"))
+        add_field("description", metadata.get("description"))
+
+    groups.append(_manifest_policy_article(item))
+    return groups
+
+
+def validate_manifest_channel_policy(data: list[dict]) -> None:
+    """Reject an unsafe manifest before the first external API side effect."""
+    for item in data:
+        for evidence_group in _manifest_policy_evidence_groups(item):
+            reason = channel_policy_rejection_reason(evidence_group)
+            if reason:
+                rank = item.get("rank", "?")
+                raise ValueError(f"Rank {rank} rejected by channel policy: {reason}")
 
 
 def _load_manifest(manifest_path: Path) -> list[dict]:
@@ -250,6 +395,7 @@ def upload_manifest_with_api(
             raise RuntimeError("Public uploads require YOUTUBE_CHANNEL_ID or EXPECTED_YOUTUBE_CHANNEL_ID")
 
     data = _load_manifest(source_manifest)
+    validate_manifest_channel_policy(data)
     output_manifest.parent.mkdir(parents=True, exist_ok=True)
     results = []
 
@@ -286,7 +432,7 @@ def upload_manifest_with_api(
             item.get("article_url"),
         )
         with file_lock(UPLOAD_HISTORY_LOCK):
-            reason = duplicate_reason(item, load_history(UPLOAD_HISTORY))
+            reason = duplicate_reason(item, load_upload_history_strict())
         if reason:
             result = _skip_duplicate_result(item, video_path, title, reason)
             results.append(result)
@@ -309,8 +455,14 @@ def upload_manifest_with_api(
             )
             continue
 
+        upload_state = {"started": False}
+
+        def mark_upload_started() -> None:
+            persist_upload_started(item)
+            upload_state["started"] = True
+
         try:
-            uploaded = upload_video(
+            raw_upload = upload_video(
                 video_path=video_path,
                 title=title,
                 description=desc,
@@ -318,30 +470,52 @@ def upload_manifest_with_api(
                 notify_subscribers=os.environ.get("YOUTUBE_NOTIFY_SUBSCRIBERS", "").lower()
                 in {"1", "true", "yes"},
                 expected_channel_id=expected_channel_id,
+                on_upload_started=mark_upload_started,
             )
-        except Exception:
-            clear_upload_reservation(item)
+        except (FileNotFoundError, IsADirectoryError, PermissionError) as exc:
+            if upload_state["started"]:
+                # The exception type alone cannot prove the insert request was
+                # never sent once the irreversible boundary was crossed.
+                retain_unknown_upload_outcome(item, exc)
+            else:
+                # Deterministic local media failures before an insert request
+                # may clear their reservation for a safe retry after repair.
+                clear_upload_reservation(item)
             raise
-        result = {
-            "rank": rank,
-            "video_path": video_path,
-            "title": uploaded["title"],
-            "description": uploaded["description"],
-            "article_title": item.get("article_title"),
-            "article_url": item.get("article_url"),
-            "article_id": item.get("article_id"),
-            "source": item.get("source"),
-            "visibility": uploaded["visibility"],
-            "video_id": uploaded["video_id"],
-            "uploaded_url": uploaded["uploaded_url"],
-            "source_video_path": item["video_path"],
-            "uploaded_at_unix": time.time(),
-            "upload_provider": "youtube_api",
-        }
-        if update_history:
+        except Exception as exc:
+            if upload_state["started"]:
+                retain_unknown_upload_outcome(item, exc)
+            else:
+                # Dependency loading, credential/service construction, and
+                # expected-channel verification all finish before this boundary.
+                clear_upload_reservation(item)
+            raise
+
+        try:
+            uploaded = _require_upload_receipt(raw_upload)
+            result = {
+                "rank": rank,
+                "video_path": video_path,
+                "title": uploaded["title"],
+                "description": uploaded["description"],
+                "article_title": item.get("article_title"),
+                "article_url": item.get("article_url"),
+                "article_id": item.get("article_id"),
+                "source": item.get("source"),
+                "visibility": uploaded["visibility"],
+                "video_id": uploaded["video_id"],
+                "uploaded_url": uploaded["uploaded_url"],
+                "source_video_path": item["video_path"],
+                "uploaded_at_unix": time.time(),
+                "upload_provider": "youtube_api",
+            }
+            # API upload is the irreversible side effect. Finalize its durable
+            # receipt before output-manifest or archive bookkeeping can fail.
+            # Unlisted uploads are also real uploads and must block re-upload.
             finalize_upload_reservation(item, result)
-        else:
-            clear_upload_reservation(item)
+        except Exception as exc:
+            retain_unknown_upload_outcome(item, exc)
+            raise
         results.append(result)
         _write_results(output_manifest, results)
         if update_archive:

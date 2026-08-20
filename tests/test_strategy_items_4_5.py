@@ -15,12 +15,13 @@ if str(SRC_DIR) not in sys.path:
 
 
 class ShortScriptPolicyTests(unittest.TestCase):
-    def test_news_prompt_targets_30_to_40_seconds_and_question_preview_hook(self):
+    def test_news_prompt_targets_32_to_38_seconds_and_conclusion_preview_hook(self):
         from news.shorts import build_shorts_script_prompt
 
         prompt = build_shorts_script_prompt({"title": "새 칩 공개", "raw_excerpt": "성능 향상"})
 
-        self.assertIn("30~40초", prompt)
+        self.assertIn("32~38초", prompt)
+        self.assertIn("결론", prompt)
         self.assertIn("질문형", prompt)
         self.assertIn("첫 3초", prompt)
         self.assertIn("답의 방향", prompt)
@@ -44,10 +45,12 @@ class ShortScriptPolicyTests(unittest.TestCase):
         ), patch.object(youtube, "_persist_script_review"):
             youtube.generate_script()
 
-        self.assertIn("30~40초", calls[0])
+        self.assertIn("32~38초", calls[0])
+        self.assertIn("결론", calls[0])
         self.assertIn("질문형", calls[0])
         self.assertIn("답의 방향", calls[0])
-        self.assertIn("30~40초", calls[1])
+        self.assertIn("32~38초", calls[1])
+        self.assertIn("결론", calls[1])
         self.assertIn("질문형", calls[1])
         self.assertIn("답의 방향", calls[1])
 

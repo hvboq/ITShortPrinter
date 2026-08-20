@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +101,7 @@ def upload_video(
     notify_subscribers: bool = False,
     expected_channel_id: str = "",
     youtube_service=None,
+    on_upload_started: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Upload a video through YouTube Data API v3 videos.insert."""
     path = Path(video_path)
@@ -130,6 +132,8 @@ def upload_video(
         media_body=media,
         notifySubscribers=bool(notify_subscribers),
     )
+    if on_upload_started is not None:
+        on_upload_started()
     response = request.execute()
     video_id = str(response.get("id", "")).strip()
     if not video_id:

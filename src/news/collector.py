@@ -16,6 +16,7 @@ from .fetcher import fetch_rss
 from .ranker import (
     SOURCE_CONFIDENCE,
     classify_event,
+    engagement_evidence_bonus,
     is_channel_scope_excluded,
     is_speculative,
     rank_articles,
@@ -44,6 +45,7 @@ def _advanced_article_to_ranked_dict(article) -> dict:
     speculative = is_speculative(classification_record)
     rumor_status = item.get("rumor_status") or ("rumor" if speculative else "confirmed")
     policy_bonus = strategy_priority_bonus(text, classification_record)
+    evidence_bonus, evidence_reasons = engagement_evidence_bonus(text, event_type, source_tier)
     shorts_score = min(100, base_score + policy_bonus)
     if speculative:
         shorts_score = min(shorts_score, 74)
@@ -69,6 +71,8 @@ def _advanced_article_to_ranked_dict(article) -> dict:
         "audience_fit": item.get("audience_fit", ""),
         "shorts_score": shorts_score,
         "strategy_priority_bonus": policy_bonus,
+        "engagement_evidence_bonus": evidence_bonus,
+        "engagement_evidence_reasons": evidence_reasons,
         "alert_allowed": shorts_score >= 75 and not speculative,
         "rumor_status": rumor_status,
         "advanced_scores": {
@@ -145,10 +149,11 @@ def _collect_ranked_news_from_pipeline(limit: int) -> list[dict]:
     from news_pipeline import NewsPipeline
 
     pipeline = NewsPipeline(config=config)
-    return _filter_channel_scope([
+    eligible = _filter_channel_scope([
         _advanced_article_to_ranked_dict(article)
-        for article in pipeline.collect_ranked_articles()[:limit]
+        for article in pipeline.collect_ranked_articles()
     ])
+    return eligible[:limit]
 
 
 def collect_ranked_news(sources: list[dict] | None = None, limit: int = 20) -> list[dict]:

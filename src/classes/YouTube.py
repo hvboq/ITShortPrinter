@@ -15,6 +15,7 @@ from uuid import uuid4
 from constants import *
 from news.shorts import build_shorts_script_prompt, choice_question_policy, remove_forbidden_choice_questions
 from .youtube_content import clean_generated_korean_text
+from .youtube_content import clean_grounded_hashtags
 from .youtube_content import clean_metadata_title
 from .youtube_content import normalize_news_article
 from .youtube_content import script_quality_warnings
@@ -330,8 +331,8 @@ class YouTube:
 아래 대본을 업로드 전 한 번 검토하고, 필요하면 최소한으로 수정한 최종 내레이션 대본을 제시해.
 
 검수 기준:
-- 전체 분량이 보통 말하기 속도로 30~40초에 맞는다.
-- 첫 문장이 질문형 훅으로 시작하고, 첫 3초 안에 답의 방향까지 즉시 예고한다. 질문만 던지고 답을 미루면 수정한다.
+- 전체 분량이 보통 말하기 속도로 32~38초에 맞는다.
+- 첫 문장이 질문형 훅으로 시작하되, 첫 3초 안에 결론이나 핵심 수치로 답의 방향까지 먼저 제시한다. 질문만 던지고 답을 미루면 수정한다.
 - 무엇이 발표/출시/변경되었는지 바로 이해된다.
 - 왜 중요한지 일반 IT 관심층 관점에서 설명된다.
 - 한국어가 자연스럽고 말로 읽기 좋다.
@@ -384,7 +385,7 @@ class YouTube:
         문제: {issues}
 
         목표:
-        - 보통 말하기 속도로 30~40초 분량
+        - 보통 말하기 속도로 32~38초 분량
         - 첫 문장이 질문형 훅으로 시작하고 첫 3초 안에 답의 방향을 즉시 예고
         - 모바일 자막으로 읽기 쉬운 호흡
         - 마크다운, 제목, 번호, NARRATOR/VOICEOVER 라벨 없이 실제 내레이션 문장만 출력
@@ -431,7 +432,7 @@ class YouTube:
             )
         else:
             prompt = f"""
-        {sentence_length}문장 이내, 보통 말하기 속도로 30~40초 분량의 한국어 유튜브 쇼츠 대본을 작성해.
+        {sentence_length}문장 이내, 보통 말하기 속도로 32~38초 분량의 한국어 유튜브 쇼츠 대본을 작성해.
 
         대본은 실제로 읽을 수 있는 짧은 문장들로만 구성해.
         예시 형식:
@@ -439,7 +440,7 @@ class YouTube:
 
         절대 이 프롬프트를 언급하지 마.
         "안녕하세요", "오늘 영상에 오신 걸 환영합니다" 같은 불필요한 도입 없이 바로 핵심으로 들어가.
-        첫 문장은 짧은 질문형 훅으로 시작하고 같은 문장 안에서 답의 방향을 즉시 예고해. 이 둘이 첫 3초 안에 들려야 하며 질문만 던지고 답을 미루면 안 돼.
+        첫 문장은 짧은 질문형 훅으로 시작하되 같은 문장 안에서 결론이나 핵심 수치로 답의 방향을 먼저 제시해. 이 둘이 첫 3초 안에 들려야 하며 질문만 던지고 답을 미루면 안 돼.
         대본은 반드시 주제와 직접 관련되어야 한다.
         
         반드시 {sentence_length}문장 제한을 지켜. 각 문장은 짧게 작성해.
@@ -488,7 +489,7 @@ class YouTube:
         ) if article is not None else (getattr(self, "subject", ""),)
         metadata_source_text = " ".join(str(value or "") for value in metadata_source_values).strip()
         title = self._clean_metadata_title(self.generate_response(
-            f"다음 주제에 맞는 유튜브 쇼츠 제목을 반드시 한국어로만 작성해. 제품명과 브랜드명은 뉴스 이해에 꼭 필요할 때만 최소한으로 유지하되, S27 Pro, S26 FE, A37 5G, RTX 5090, M5처럼 숫자·영문이 섞인 공식 모델명은 한글로 풀어 쓰거나 번역하지 말고 원문 표기를 그대로 유지해. 공식 광고처럼 보이는 과장 표현(국내 최초!, 역대급, 폭발, 극대화하는 법, 새로운 기준)은 피해서 중립적인 뉴스 제목으로 써. 첫 3초 시청자를 잡아끄는 Hook(질문·충격 수치·반전 제시)을 자연스럽게 녹여내고, 해시태그 3~4개를 포함하되 원문 제목이나 요약에 없는 모델명·세대명 또는 모델 코드형 해시태그를 절대 만들지 말고, 원문으로 확인되는 모델 해시태그와 일반 주제 해시태그만 사용해. 전체 110자 미만으로 제한해. 깨진 문자, 한글 자모만 남은 글자, 이모지, 따옴표를 쓰지 마. 제목만 반환해. 원문 제목/요약: {metadata_source_text}"
+            f"다음 주제에 맞는 유튜브 쇼츠 제목을 반드시 한국어로만 작성해. 제품명과 브랜드명은 뉴스 이해에 꼭 필요할 때만 최소한으로 유지하되, S27 Pro, S26 FE, A37 5G, RTX 5090, M5처럼 숫자·영문이 섞인 공식 모델명은 한글로 풀어 쓰거나 번역하지 말고 원문 표기를 그대로 유지해. 공식 광고처럼 보이는 과장 표현(국내 최초!, 역대급, 폭발, 극대화하는 법, 새로운 기준)은 피해서 중립적인 뉴스 제목으로 써. 제목 앞부분에 기사로 확인되는 결론이나 구체적 수치를 먼저 배치하고, 질문형 Hook을 쓰더라도 질문만 던진 채 답을 미루지 마. 기사에 수치나 날짜가 있으면 원문에 실제 존재하는 수치나 날짜만 사용해 구체적인 변화를 보여 줘. 수치나 날짜가 없으면 창작하지 마. 해시태그 3~4개를 포함하되 원문 제목이나 요약에 없는 모델명·세대명 또는 모델 코드형 해시태그를 절대 만들지 말고, 원문으로 확인되는 모델 해시태그와 일반 주제 해시태그만 사용해. 전체 110자 미만으로 제한해. 깨진 문자, 한글 자모만 남은 글자, 이모지, 따옴표를 쓰지 마. 제목만 반환해. 원문 제목/요약: {metadata_source_text}"
         ))
 
         if len(title) > 110:
@@ -499,6 +500,7 @@ class YouTube:
         description = self._clean_generated_korean_text(self.generate_response(
             f"다음 쇼츠 대본을 바탕으로 유튜브 영상 설명을 반드시 한국어로만 작성해. 제품명과 브랜드명은 뉴스 이해에 필요한 경우만 최소한으로 유지해. 구독 유도는 허용하지만 저장 유도는 하지 마. 공식 광고처럼 보이는 과장 표현, 마크다운 굵게 표시, 목록 기호, 영어 섹션 제목은 쓰지 말고 자연스러운 한국어 설명문만 반환해. 대본: {self.script}"
         ))
+        description = clean_grounded_hashtags(description, metadata_source_values)
 
         self.metadata = {"title": title, "description": description}
 

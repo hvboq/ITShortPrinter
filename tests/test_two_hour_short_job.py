@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -85,6 +86,100 @@ class TwoHourShortJobTests(unittest.TestCase):
 
         self.assertEqual(selected["url"], "https://example.com/consumer")
 
+    def test_product_launch_live_and_archive_skip_game_remaster_but_keep_gaming_hardware(self) -> None:
+        job = load_job_module()
+        game = {
+            "id": "game",
+            "title": "‘스페셜포스 리마스터’ 정식 출시 앞두고 사전예약 시작 - 아이러브PC방",
+            "raw_excerpt": "온라인 FPS 타이틀의 정식 서비스와 사전예약 혜택을 공개했다.",
+            "url": "https://example.com/special-force-remaster",
+            "event_type": "product_launch",
+            "audience_fit": "consumer",
+            "shorts_score": 99,
+        }
+        hardware = {
+            "id": "hardware",
+            "title": "ASUS ROG 게이밍 모니터 국내 출시",
+            "raw_excerpt": "새 OLED 디스플레이 하드웨어의 판매를 시작했다.",
+            "url": "https://example.com/gaming-monitor",
+            "event_type": "product_launch",
+            "audience_fit": "consumer",
+            "shorts_score": 60,
+        }
+
+        with patch.object(job, "collect_product_launch_news", return_value=[game, hardware]), patch.object(
+            job, "load_upload_history", return_value=[]
+        ):
+            self.assertEqual(
+                job.select_next_article(10, topic="product_launch")["url"],
+                hardware["url"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "archive.sqlite3"
+            create_archive_db(db_path, [game, hardware])
+            with patch.object(job, "ARCHIVE_DB", db_path), patch.object(
+                job, "collect_product_launch_news", return_value=[]
+            ), patch.object(job, "load_upload_history", return_value=[]):
+                self.assertEqual(
+                    job.select_next_article(10, topic="product_launch")["url"],
+                    hardware["url"],
+                )
+
+    def test_final_product_selection_rejects_explicit_speculation_wording(self) -> None:
+        job = load_job_module()
+        official = {
+            "title": "Samsung officially launches Galaxy Z Fold9 preorder",
+            "raw_excerpt": "Confirmed official preorder sales start today.",
+            "url": "https://example.com/official-fold9",
+            "event_type": "product_launch",
+            "rumor_status": "official",
+            "audience_fit": "consumer",
+            "shorts_score": 1,
+        }
+        speculative_cases = (
+            (
+                "애플이 9월 9일 행사에서 첫 번째 폴더블 아이폰을 공개할 것이라는 소문이 돌고 있습니다. - Vietnam.vn",
+                "소비자용 폴더블 스마트폰 공개 기사",
+                "product_launch",
+            ),
+            (
+                "애플 폴더블 아이폰 공개 계획",
+                "애플 폴더블 아이폰이 9월 공개될 전망입니다",
+                "",
+            ),
+            ("갤럭시 Z Fold9 출시 정보 유출", "제품 출시 정보", "product_launch"),
+            ("Foldable iPhone launch rumor points to September", "Product launch", ""),
+            ("Leaked report says Foldable iPhone launches in September", "Product launch", "product_launch"),
+            ("Analyst forecast says Foldable iPhone launches in September", "Product launch", "product_launch"),
+        )
+
+        for index, (title, excerpt, event_type) in enumerate(speculative_cases):
+            speculative = {
+                "title": title,
+                "raw_excerpt": excerpt,
+                "url": f"https://example.com/speculative-{index}",
+                "audience_fit": "consumer",
+                "shorts_score": 100,
+            }
+            if event_type:
+                speculative["event_type"] = event_type
+            with self.subTest(title=title):
+                selected = job._select_final_candidate(
+                    [speculative, official], "product_launch"
+                )
+                self.assertEqual(selected["url"], official["url"])
+
+    def test_product_gate_rejects_market_shipment_metrics_even_if_misclassified(self) -> None:
+        job = load_job_module()
+        market_metric = {
+            "title": "상반기 스마트폰 AP 출하량 15% 감소…메모리값 폭등 직격탄",
+            "raw_excerpt": "스마트폰 프로세서 시장 규모가 줄었다.",
+            "event_type": "price_availability",
+        }
+
+        self.assertFalse(job.matches_requested_topic(market_metric, "product_launch"))
+
     def test_product_launch_final_live_selection_keeps_strategic_production_exception_highest(self) -> None:
         job = load_job_module()
         articles = [
@@ -109,7 +204,7 @@ class TwoHourShortJobTests(unittest.TestCase):
 
         self.assertEqual(selected["url"], "https://example.com/archive-consumer")
 
-    def test_general_final_selection_still_uses_normal_score_ordering(self) -> None:
+    def test_general_final_selection_hard_excludes_non_strategic_b2b_even_at_high_score(self) -> None:
         job = load_job_module()
         articles = [
             {"title": "기업용 키보드 출시", "raw_excerpt": "B2B", "url": "https://example.com/high", "shorts_score": 99},
@@ -118,7 +213,7 @@ class TwoHourShortJobTests(unittest.TestCase):
         with patch.object(job, "collect_ranked_news", return_value=articles), patch.object(job, "load_upload_history", return_value=[]):
             selected = job.select_next_article(10, topic="")
 
-        self.assertEqual(selected["url"], "https://example.com/high")
+        self.assertEqual(selected["url"], "https://example.com/low")
 
     def test_live_and_archive_selection_hard_exclude_non_it_verticals(self) -> None:
         job = load_job_module()
@@ -431,6 +526,17 @@ class TwoHourShortJobTests(unittest.TestCase):
 
         self.assertFalse(job.matches_requested_topic(delayed_article, "product_launch"))
 
+    def test_product_launch_topic_rejects_distant_future_roadmap(self) -> None:
+        job = load_job_module()
+        distant_year = datetime.now(timezone.utc).year + 3
+        roadmap_article = {
+            "title": f"삼성, ZHBM {distant_year}년 이후 출시",
+            "raw_excerpt": "메모리 로드맵에 따라 향후 제품 출시를 계획한다.",
+            "event_type": "product_launch",
+        }
+
+        self.assertFalse(job.matches_requested_topic(roadmap_article, "product_launch"))
+
     def test_product_launch_topic_rejects_financial_trading_desk_launches(self) -> None:
         job = load_job_module()
         finance_article = {
@@ -582,6 +688,55 @@ class TwoHourShortJobTests(unittest.TestCase):
         self.assertEqual(selected["url"], "https://example.com/market")
         general.assert_called_once_with(limit=10)
         product.assert_not_called()
+
+    def test_product_launch_topic_rejects_game_store_release(self) -> None:
+        job = load_job_module()
+        article = {
+            "title": "더 라그나로크, 원스토어·갤럭시 스토어 출시",
+            "raw_excerpt": "모바일 게임의 앱 마켓 서비스를 시작한다.",
+            "event_type": "product_launch",
+        }
+        self.assertFalse(job.matches_requested_topic(article, "product_launch"))
+
+    def test_product_launch_topic_rejects_promotional_tie_in(self) -> None:
+        job = load_job_module()
+        articles = [
+            {
+                "title": "삼성전자·넷플릭스, 갤럭시 Z8 신제품 출시에 동궁 테마 무상 제공",
+                "raw_excerpt": "출시 기념 무료 테마 프로모션을 진행한다.",
+                "event_type": "product_launch",
+            },
+            {
+                "title": "갤럭시 Z 폴드8 출시 기념 동궁 테마 무료 제공",
+                "raw_excerpt": "신제품 연계 무료 제공 행사다.",
+                "event_type": "product_launch",
+            },
+        ]
+        for article in articles:
+            with self.subTest(title=article["title"]):
+                self.assertFalse(job.matches_requested_topic(article, "product_launch"))
+
+    def test_product_launch_topic_rejects_non_it_lifestyle_product(self) -> None:
+        job = load_job_module()
+        article = {
+            "title": "픽시 감성부터 가족 나들이까지, 청소년 자전거 2종 출시",
+            "raw_excerpt": "새 생활 제품의 판매를 시작한다.",
+            "event_type": "product_launch",
+        }
+        self.assertFalse(job.matches_requested_topic(article, "product_launch"))
+
+    def test_product_launch_topic_rejects_explicitly_stale_publication_date(self) -> None:
+        job = load_job_module()
+        base = {
+            "title": "애플 아이폰 신제품 국내 판매 시작",
+            "raw_excerpt": "스마트폰 카메라 성능을 강화하고 판매를 시작했다.",
+            "event_type": "price_availability",
+        }
+        stale = dict(base, published_at="2021-10-08T07:00:00+00:00")
+        recent = dict(base, published_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+
+        self.assertFalse(job.matches_requested_topic(stale, "product_launch"))
+        self.assertTrue(job.matches_requested_topic(recent, "product_launch"))
 
     def test_product_launch_topic_uses_dedicated_news_collector(self) -> None:
         job = load_job_module()
