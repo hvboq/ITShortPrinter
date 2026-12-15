@@ -340,9 +340,10 @@ def _image_content_fingerprint(image: Image.Image) -> str:
         method=resample,
         centering=(0.5, 0.5),
     )
+    get_pixels = getattr(sample, "get_flattened_data", sample.getdata)
     quantized = bytes(
         channel // 16
-        for pixel in sample.getdata()
+        for pixel in get_pixels()
         for channel in pixel
     )
     return hashlib.sha256(quantized).hexdigest()
