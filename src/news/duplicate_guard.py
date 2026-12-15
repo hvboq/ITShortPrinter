@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from uuid import uuid4
 
 TITLE_SIMILARITY_THRESHOLD = 0.90
 TITLE_TOKEN_OVERLAP_THRESHOLD = 0.82
@@ -283,30 +284,61 @@ def write_history(history_path: Path, history: list[dict[str, Any]]) -> None:
 @contextmanager
 def file_lock(lock_path: Path, stale_seconds: int = _LOCK_STALE_SECONDS):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd: int | None = None
+    owner_token = f"{os.getpid()}:{time.time_ns()}:{uuid4().hex}"
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, json.dumps({"pid": os.getpid(), "created_at": time.time()}).encode("utf-8"))
+            try:
+                os.write(
+                    fd,
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "created_at": time.time(),
+                            "owner_token": owner_token,
+                        }
+                    ).encode("utf-8"),
+                )
+            finally:
+                os.close(fd)
             break
         except FileExistsError:
             try:
-                age = time.time() - lock_path.stat().st_mtime
+                stat = lock_path.stat()
+                age = time.time() - stat.st_mtime
+                stale_mtime_ns = stat.st_mtime_ns
             except FileNotFoundError:
                 continue
             if age > stale_seconds:
+                stale_owner = ""
                 try:
+                    existing = json.loads(lock_path.read_text(encoding="utf-8"))
+                    if isinstance(existing, dict):
+                        stale_owner = str(existing.get("owner_token") or "")
+                except Exception:
+                    pass
+                try:
+                    if stale_owner:
+                        current = json.loads(lock_path.read_text(encoding="utf-8"))
+                        if isinstance(current, dict) and current.get("owner_token") != stale_owner:
+                            continue
+                    elif lock_path.stat().st_mtime_ns != stale_mtime_ns:
+                        continue
                     lock_path.unlink()
                     continue
-                except FileNotFoundError:
+                except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+                    time.sleep(0.05)
                     continue
             time.sleep(0.2)
     try:
         yield
     finally:
-        if fd is not None:
-            os.close(fd)
         try:
-            lock_path.unlink()
-        except FileNotFoundError:
-            pass
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            lock_data = None
+        if isinstance(lock_data, dict) and lock_data.get("owner_token") == owner_token:
+            try:
+                lock_path.unlink()
+            except FileNotFoundError:
+                pass

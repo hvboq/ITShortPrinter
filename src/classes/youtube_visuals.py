@@ -381,6 +381,8 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
             ],
             cwd=ROOT_DIR,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=timeout,
             check=False,

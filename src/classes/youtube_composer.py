@@ -379,7 +379,9 @@ def compose_short_video(
         afx,
     )
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    output_dir = os.path.dirname(output_path)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
 
     tts_clip = AudioFileClip(tts_path)
     image_clips = []

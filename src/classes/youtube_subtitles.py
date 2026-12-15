@@ -56,8 +56,8 @@ def split_script_for_subtitles(text: str, max_chars: int = 34) -> list[str]:
             candidate = f"{current} {word}".strip()
             if current and len(candidate) > max_chars:
                 chunks.append(current)
-                current = word
-            elif len(word) > max_chars and not current:
+                current = ""
+            if len(word) > max_chars and not current:
                 for idx in range(0, len(word), max_chars):
                     part = word[idx : idx + max_chars]
                     if len(part) == max_chars:
@@ -65,7 +65,7 @@ def split_script_for_subtitles(text: str, max_chars: int = 34) -> list[str]:
                     else:
                         current = part
             else:
-                current = candidate
+                current = f"{current} {word}".strip()
         if current:
             chunks.append(current)
 
@@ -279,11 +279,12 @@ def _wrap_text_by_pixels(draw, text: str, font, max_width: int, stroke_width: in
     current = ""
     for word in words:
         candidate = f"{current} {word}".strip()
-        if not current or _text_width(draw, candidate, font, stroke_width) <= max_width:
+        if _text_width(draw, candidate, font, stroke_width) <= max_width:
             current = candidate
             continue
 
-        lines.append(current)
+        if current:
+            lines.append(current)
         current = word
         while _text_width(draw, current, font, stroke_width) > max_width and len(current) > 1:
             split_at = len(current) - 1

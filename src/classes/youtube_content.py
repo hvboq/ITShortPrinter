@@ -42,10 +42,10 @@ def clean_generated_korean_text(text: str) -> str:
     """Clean common LLM artifacts before TTS/subtitles/metadata are rendered."""
     text = str(text or "")
     replacements = {
-        "AIagentic": "AI",
-        "AI Agentic": "에이전틱 AI",
-        "agentic AIagentic": "에이전틱 AI",
         "Agentic AIagentic": "에이전틱 AI",
+        "agentic AIagentic": "에이전틱 AI",
+        "AI Agentic": "에이전틱 AI",
+        "AIagentic": "AI",
         "갤럭시 에이37 5세대": "갤럭시 A37 5G",
         "에이37 5세대": "A37 5G",
         "A375G": "A37 5G",

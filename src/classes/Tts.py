@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import os
 import struct
 import subprocess
@@ -16,12 +17,13 @@ EDGE_DEFAULT_VOICE = "ko-KR-SunHiNeural"
 def _run_async(coro):
     """Run an async coroutine from sync code."""
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
 
-    # This path is uncommon in the CLI, but keeps the helper safe if called from an existing loop.
-    return loop.run_until_complete(coro)
+    # An event loop is already running on this thread; run the coroutine on a fresh loop in a worker thread.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coro).result()
 
 
 def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
@@ -69,7 +71,9 @@ class TTS:
             )
 
     def synthesize(self, text, output_file=os.path.join(ROOT_DIR, ".mp", "audio.wav")):
-        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+        output_dir = os.path.dirname(output_file)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
 
         if self._provider == "silent":
             return self._synthesize_silent(text, output_file)

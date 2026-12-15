@@ -278,11 +278,35 @@ class NewsPipeline:
 
     @staticmethod
     def _escape_unsupported_xml_entities(xml_text: str) -> str:
-        return re.sub(
-            r"&(?!amp;|lt;|gt;|apos;|quot;|#[0-9]+;|#x[0-9a-fA-F]+;)",
-            "&amp;",
-            xml_text,
+        cleaned = re.sub(
+            r"[\x00-\x08\x0b\x0c\x0e-\x1f]",
+            "",
+            str(xml_text or ""),
+        ).lstrip("\ufeff \t\r\n")
+        parts = re.split(r"(<!\[CDATA\[.*?\]\]>)", cleaned, flags=re.DOTALL)
+        entity_re = re.compile(
+            r"&(?!amp;|lt;|gt;|apos;|quot;|#[0-9]+;|#x[0-9a-fA-F]+;)"
         )
+        for index in range(0, len(parts), 2):
+            parts[index] = entity_re.sub("&amp;", parts[index])
+        return "".join(parts)
+
+    @staticmethod
+    def _atom_entry_link(item: ElementTree.Element) -> str:
+        links = item.findall("{http://www.w3.org/2005/Atom}link")
+        if not links:
+            links = item.findall("link")
+        fallback = ""
+        for link_el in links:
+            href = (link_el.attrib.get("href") or "").strip()
+            if not href:
+                continue
+            rel = (link_el.attrib.get("rel") or "alternate").strip().lower()
+            if rel == "alternate":
+                return href
+            if not fallback:
+                fallback = href
+        return fallback
 
     def _collect_source_articles(self, source: str) -> list[NewsArticle]:
         config = self.SOURCE_CONFIG[source]
@@ -293,23 +317,29 @@ class NewsPipeline:
             rss_urls.append(config["rss"])
         rss_urls.extend(config.get("rss_urls", []))
         for rss_url in rss_urls:
-            candidate_urls.extend(
-                self._fetch_rss_urls(
-                    rss_url,
-                    source,
-                    config["allowed_domains"],
+            try:
+                candidate_urls.extend(
+                    self._fetch_rss_urls(
+                        rss_url,
+                        source,
+                        config["allowed_domains"],
+                    )
                 )
-            )
+            except Exception as exc:
+                warning(f"Failed to fetch RSS feed for {source}: {rss_url} ({exc})")
 
         listing_urls = config.get("seed_urls") or [config["homepage"]]
         for listing_url in listing_urls:
-            candidate_urls.extend(
-                self._extract_candidate_urls_from_homepage(
-                    source,
-                    listing_url,
-                    config["allowed_domains"],
+            try:
+                candidate_urls.extend(
+                    self._extract_candidate_urls_from_homepage(
+                        source,
+                        listing_url,
+                        config["allowed_domains"],
+                    )
                 )
-            )
+            except Exception as exc:
+                warning(f"Failed to fetch listing page for {source}: {listing_url} ({exc})")
 
         unique_urls = []
         seen_urls = set()
@@ -354,8 +384,7 @@ class NewsPipeline:
         for item in items:
             link = item.findtext("link", default="").strip()
             if not link:
-                atom_link = item.find("{http://www.w3.org/2005/Atom}link")
-                link = atom_link.attrib.get("href", "") if atom_link is not None else ""
+                link = self._atom_entry_link(item)
             if link:
                 link = urljoin(rss_url, link.strip())
             if link and self._is_valid_candidate_url(source, link, allowed_domains):
@@ -1462,7 +1491,7 @@ Content:
             try:
                 parsed = parser(normalized)
                 if parsed.tzinfo is not None:
-                    return parsed.astimezone().replace(tzinfo=None)
+                    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
                 return parsed
             except Exception:
                 continue
@@ -1531,21 +1560,38 @@ Content:
     def _extract_container(self, document: str, selector: tuple) -> str:
         if selector[0] == "tag":
             tag_name = selector[1]
-            match = re.search(
-                rf"<{tag_name}\b[^>]*>(.*?)</{tag_name}>",
+            open_match = re.search(
+                rf"<({re.escape(tag_name)})\b[^>]*>",
                 document,
-                flags=re.IGNORECASE | re.DOTALL,
+                flags=re.IGNORECASE,
             )
-            return match.group(1) if match else ""
+        else:
+            attr_name = selector[1]
+            attr_value = selector[2]
+            open_match = re.search(
+                rf"<([a-z0-9]+)\b[^>]*\b{attr_name}=['\"][^'\"]*\b{re.escape(attr_value)}\b[^'\"]*['\"][^>]*>",
+                document,
+                flags=re.IGNORECASE,
+            )
 
-        attr_name = selector[1]
-        attr_value = selector[2]
-        match = re.search(
-            rf"<([a-z0-9]+)\b[^>]*\b{attr_name}=['\"][^'\"]*\b{re.escape(attr_value)}\b[^'\"]*['\"][^>]*>(.*?)</\1>",
-            document,
-            flags=re.IGNORECASE | re.DOTALL,
+        if not open_match or open_match.group(0).rstrip().endswith("/>"):
+            return ""
+
+        matched_tag = open_match.group(1)
+        start = open_match.end()
+        depth = 1
+        tag_pattern = re.compile(
+            rf"<(/)?{re.escape(matched_tag)}\b([^>]*)>",
+            flags=re.IGNORECASE,
         )
-        return match.group(2) if match else ""
+        for inner in tag_pattern.finditer(document, start):
+            if inner.group(1):
+                depth -= 1
+                if depth == 0:
+                    return document[start : inner.start()]
+            elif not inner.group(2).rstrip().endswith("/"):
+                depth += 1
+        return ""
 
     def _html_to_text(self, document: str) -> str:
         document = re.sub(
@@ -1562,7 +1608,9 @@ Content:
         )
         document = re.sub(r"</p\s*>", "\n", document, flags=re.IGNORECASE)
         document = re.sub(r"<br\s*/?>", "\n", document, flags=re.IGNORECASE)
-        return self._normalize_whitespace(self._strip_tags(document).replace("\xa0", " "))
+        raw_text = self._strip_tags(document).replace("\xa0", " ")
+        lines = [self._normalize_whitespace(line) for line in raw_text.splitlines()]
+        return "\n".join(line for line in lines if line)
 
     def _strip_tags(self, document: str) -> str:
         return html.unescape(re.sub(r"<[^>]+>", " ", document))

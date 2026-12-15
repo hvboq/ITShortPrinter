@@ -165,10 +165,25 @@ def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
     candidates = body.get("candidates", [])
     for candidate in candidates:
         content = candidate.get("content", {})
-        for part in content.get("parts", []):
-            text = str(part.get("text", "")).strip()
-            if text:
-                return text
+        parts = content.get("parts", [])
+        answer_texts = [
+            str(part.get("text", ""))
+            for part in parts
+            if isinstance(part, dict)
+            and not part.get("thought")
+            and str(part.get("text", "")).strip()
+        ]
+        joined = "".join(answer_texts).strip()
+        if joined:
+            return joined
+        fallback_texts = [
+            str(part.get("text", ""))
+            for part in parts
+            if isinstance(part, dict) and str(part.get("text", "")).strip()
+        ]
+        fallback = "".join(fallback_texts).strip()
+        if fallback:
+            return fallback
 
     raise RuntimeError(f"Gemini did not return a text response. Response: {body}")
 

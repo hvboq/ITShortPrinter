@@ -415,7 +415,7 @@ class YouTube:
             return revised
         return script
 
-    def generate_script(self) -> str:
+    def generate_script(self, _attempt: int = 1, _max_attempts: int = 3) -> str:
         """
         Generate a script for a video, depending on the subject of the video, the number of paragraphs, and the AI model.
 
@@ -467,9 +467,15 @@ class YouTube:
         completion = self.review_script_with_local_ollama(completion)
 
         if len(completion) > 5000:
+            if _attempt >= _max_attempts:
+                raise RuntimeError(
+                    f"Generated script exceeded 5000 characters after {_max_attempts} attempts."
+                )
             if get_verbose():
-                warning("Generated Script is too long. Retrying...")
-            return self.generate_script()
+                warning(
+                    f"Generated Script is too long (attempt {_attempt}/{_max_attempts}). Retrying..."
+                )
+            return self.generate_script(_attempt=_attempt + 1, _max_attempts=_max_attempts)
 
         self.script = completion
 
@@ -805,7 +811,7 @@ class YouTube:
 
         if os.path.exists(cache):
             try:
-                with open(cache, "r") as file:
+                with open(cache, "r", encoding="utf-8") as file:
                     previous_json = json.loads(file.read() or "{}")
             except json.JSONDecodeError:
                 previous_json = {}
@@ -842,8 +848,8 @@ class YouTube:
             account_data["videos"] = videos
         videos.append(video)
 
-        with open(cache, "w") as f:
-            f.write(json.dumps(previous_json))
+        with open(cache, "w", encoding="utf-8") as f:
+            f.write(json.dumps(previous_json, ensure_ascii=False))
 
     def _split_script_for_subtitles(self, text: str, max_chars: int = 34) -> List[str]:
         """Split a Korean narration script into short subtitle chunks."""
@@ -1153,6 +1159,14 @@ class YouTube:
         Returns:
             path (str): The path to the generated MP4 File.
         """
+        # Reset per-video state so reusing a YouTube instance does not leak
+        # prior images, subtitle paths, or placeholder flags into the next video.
+        self.images = []
+        self.image_prompts = []
+        self.subtitles_path = ""
+        self.has_placeholder_visuals = False
+        self.placeholder_visual_reasons = []
+
         # Generate the Topic
         self.generate_topic()
 
@@ -1281,16 +1295,18 @@ class YouTube:
         Returns:
             videos (List[dict]): The uploaded videos.
         """
-        if not os.path.exists(get_youtube_cache_path()):
+        cache = get_youtube_cache_path()
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        if not os.path.exists(cache):
             # Create the cache file
-            with open(get_youtube_cache_path(), "w") as file:
-                json.dump({"accounts": []}, file, indent=4)
+            with open(cache, "w", encoding="utf-8") as file:
+                json.dump({"accounts": []}, file, indent=4, ensure_ascii=False)
             return []
 
         videos = []
         # Read the cache file
         try:
-            with open(get_youtube_cache_path(), "r") as file:
+            with open(cache, "r", encoding="utf-8") as file:
                 previous_json = json.loads(file.read() or "{}")
         except json.JSONDecodeError:
             previous_json = {}

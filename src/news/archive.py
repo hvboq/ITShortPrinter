@@ -231,7 +231,32 @@ def archive_articles(articles: Iterable[dict], db_path: str | Path | None = None
 
     columns = list(rows[0].keys())
     placeholders = ", ".join(f":{column}" for column in columns)
-    updates = ", ".join(f"{column}=excluded.{column}" for column in columns if column != "id")
+    lifecycle_coalesce_columns = {
+        "shorts_selected_at",
+        "shorts_generated_at",
+        "shorts_uploaded_at",
+        "shorts_video_path",
+        "shorts_uploaded_url",
+        "shorts_rank",
+    }
+    update_clauses = []
+    for column in columns:
+        if column == "id":
+            continue
+        if column == "shorts_video_status":
+            update_clauses.append(
+                "shorts_video_status=CASE "
+                "WHEN excluded.shorts_video_status = 'not_generated' "
+                "THEN articles.shorts_video_status "
+                "ELSE excluded.shorts_video_status END"
+            )
+        elif column in lifecycle_coalesce_columns:
+            update_clauses.append(
+                f"{column}=COALESCE(excluded.{column}, articles.{column})"
+            )
+        else:
+            update_clauses.append(f"{column}=excluded.{column}")
+    updates = ", ".join(update_clauses)
     sql = f"""
         INSERT INTO articles ({', '.join(columns)})
         VALUES ({placeholders})
