@@ -375,9 +375,9 @@ def _archive_fallback_candidates(
             continue
         if article_urls(article) & canonical_used_urls or (title and title in used_titles):
             continue
-        if not topic and _is_dedicated_product_launch_archive_source(article):
-            continue
         if topic and not matches_requested_topic(article, topic):
+            continue
+        if not _is_product_launch_topic(topic) and _is_dedicated_product_launch_archive_source(article):
             continue
         candidates.append(article)
     return candidates
@@ -444,50 +444,57 @@ def select_next_article(limit: int, topic: str = "") -> Any:
 def acquire_lock(lock_ttl_minutes: int) -> bool:
     global _LOCK_OWNER_TOKEN
     JOB_DIR.mkdir(parents=True, exist_ok=True)
-    owner_token = f"{os.getpid()}:{time.time_ns()}"
-    try:
-        fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
+    for _ in range(5):
+        owner_token = f"{os.getpid()}:{time.time_ns()}"
         try:
-            lock = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
-            started_at = int(lock.get("started_at", 0))
-            stale_owner_token = str(lock.get("owner_token", ""))
-            stale_mtime_ns = LOCK_FILE.stat().st_mtime_ns
-        except Exception:
-            stale_owner_token = ""
+            fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
             try:
                 stale_mtime_ns = LOCK_FILE.stat().st_mtime_ns
             except FileNotFoundError:
-                return acquire_lock(lock_ttl_minutes)
-            started_at = int(stale_mtime_ns / 1_000_000_000)
-        age = _now() - started_at
-        if age < lock_ttl_minutes * 60:
-            print(f"LOCK_ACTIVE|age_seconds={age}|path={LOCK_FILE}", flush=True)
-            return False
-        print(f"LOCK_STALE|age_seconds={age}|path={LOCK_FILE}", flush=True)
-        try:
-            if stale_owner_token:
-                current_lock = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
-                if current_lock.get("owner_token") != stale_owner_token:
-                    return acquire_lock(lock_ttl_minutes)
-            elif LOCK_FILE.stat().st_mtime_ns != stale_mtime_ns:
-                return acquire_lock(lock_ttl_minutes)
-            LOCK_FILE.unlink()
-        except FileNotFoundError:
-            pass
-        except Exception:
-            print(f"LOCK_STALE_UNLINK_SKIPPED|reason=owner_check_failed|path={LOCK_FILE}", flush=True)
-            return False
-        return acquire_lock(lock_ttl_minutes)
-    with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
-        json.dump(
-            {"pid": os.getpid(), "started_at": _now(), "owner_token": owner_token},
-            lock_file,
-            ensure_ascii=False,
-            indent=2,
-        )
-    _LOCK_OWNER_TOKEN = owner_token
-    return True
+                continue
+            mtime_started_at = int(stale_mtime_ns / 1_000_000_000)
+            stale_owner_token = ""
+            started_at = mtime_started_at
+            try:
+                lock = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
+                if isinstance(lock, dict):
+                    raw_started_at = int(lock.get("started_at") or 0)
+                    if raw_started_at > 0:
+                        started_at = raw_started_at
+                    stale_owner_token = str(lock.get("owner_token") or "")
+            except Exception:
+                pass
+            age = _now() - started_at
+            if age < lock_ttl_minutes * 60:
+                print(f"LOCK_ACTIVE|age_seconds={age}|path={LOCK_FILE}", flush=True)
+                return False
+            print(f"LOCK_STALE|age_seconds={age}|path={LOCK_FILE}", flush=True)
+            try:
+                if stale_owner_token:
+                    current_lock = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
+                    if not isinstance(current_lock, dict) or current_lock.get("owner_token") != stale_owner_token:
+                        continue
+                elif LOCK_FILE.stat().st_mtime_ns != stale_mtime_ns:
+                    continue
+                LOCK_FILE.unlink()
+            except FileNotFoundError:
+                pass
+            except Exception:
+                print(f"LOCK_STALE_UNLINK_SKIPPED|reason=owner_check_failed|path={LOCK_FILE}", flush=True)
+                return False
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
+            json.dump(
+                {"pid": os.getpid(), "started_at": _now(), "owner_token": owner_token},
+                lock_file,
+                ensure_ascii=False,
+                indent=2,
+            )
+        _LOCK_OWNER_TOKEN = owner_token
+        return True
+    print(f"LOCK_ACTIVE|reason=contention|path={LOCK_FILE}", flush=True)
+    return False
 
 
 def release_lock() -> None:
@@ -501,8 +508,9 @@ def release_lock() -> None:
         return
     except Exception:
         print(f"LOCK_RELEASE_SKIPPED|reason=unreadable_lock|path={LOCK_FILE}", flush=True)
+        _LOCK_OWNER_TOKEN = None
         return
-    if lock.get("owner_token") != _LOCK_OWNER_TOKEN:
+    if not isinstance(lock, dict) or lock.get("owner_token") != _LOCK_OWNER_TOKEN:
         print(f"LOCK_RELEASE_SKIPPED|reason=owner_changed|path={LOCK_FILE}", flush=True)
         _LOCK_OWNER_TOKEN = None
         return
@@ -593,7 +601,7 @@ def run_job() -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     SCREEN_DIR.mkdir(parents=True, exist_ok=True)
 
-    visibility = os.environ.get("SHORTS_JOB_VISIBILITY", "unlisted").strip().lower()
+    visibility = (os.environ.get("SHORTS_JOB_VISIBILITY") or "unlisted").strip().lower()
     if visibility not in {"public", "unlisted"}:
         raise ValueError("SHORTS_JOB_VISIBILITY must be public or unlisted")
     if visibility == "public" and os.environ.get("ALLOW_PUBLIC_UPLOAD", "").strip().lower() not in {"1", "true", "yes"}:

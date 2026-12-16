@@ -306,7 +306,10 @@ def prune_daily_top_articles(
                     FROM ranked r
                     JOIN thresholds t USING(d)
                     JOIN articles a ON a.id = r.id
-                    WHERE r.shorts_score < t.threshold_score
+                    WHERE (
+                        r.shorts_score < t.threshold_score
+                        OR (r.shorts_score IS NULL AND t.threshold_score IS NOT NULL)
+                    )
                       AND a.shorts_video_status = 'not_generated'
                 )
                 DELETE FROM articles WHERE id IN (SELECT id FROM delete_ids)
@@ -336,9 +339,9 @@ def prune_daily_top_articles(
 
 def article_lookup_keys(article: dict) -> tuple[str | None, str | None, str | None]:
     """Return archive lookup keys: id, canonical/url, title."""
-    article_id = article.get("id")
+    article_id = article.get("id") or article.get("article_id")
     url = article.get("canonical_url") or article.get("url") or article.get("article_url")
-    title = article.get("title") or article.get("article_title")
+    title = article.get("article_title") or article.get("title")
     return (
         str(article_id) if article_id else None,
         str(url) if url else None,

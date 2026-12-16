@@ -57,12 +57,19 @@ def get_active_model() -> str | None:
     return _selected_model
 
 
+def _normalize_gemini_model(model_name: str | None) -> str:
+    """Strip whitespace and an optional leading models/ prefix."""
+    raw = str(model_name or "").strip()
+    if raw.lower().startswith("models/"):
+        raw = raw.split("/", 1)[1].strip()
+    return raw
+
+
 def _is_gemini_model(model_name: str | None) -> bool:
     """
     Returns True when the model should be routed to Google's Gemini API.
     """
-    normalized = str(model_name or "").strip().lower()
-    return normalized.startswith("gemini")
+    return _normalize_gemini_model(model_name).lower().startswith("gemini")
 
 
 def _is_hermes_model(model_name: str | None) -> bool:
@@ -107,6 +114,7 @@ def _run_hermes_chat(prompt: str, model_name: str | None = None) -> str:
         input=None,
         capture_output=True,
         encoding="utf-8",
+        errors="replace",
         timeout=300,
         check=False,
     )
@@ -145,7 +153,8 @@ def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
         requests = requests_module
 
     base_url = get_nanobanana2_api_base_url().rstrip("/")
-    endpoint = f"{base_url}/models/{model_name}:generateContent"
+    normalized_model = _normalize_gemini_model(model_name)
+    endpoint = f"{base_url}/models/{normalized_model}:generateContent"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -162,10 +171,14 @@ def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
     response.raise_for_status()
     body = response.json()
 
-    candidates = body.get("candidates", [])
+    candidates = body.get("candidates") or []
     for candidate in candidates:
-        content = candidate.get("content", {})
-        parts = content.get("parts", [])
+        if not isinstance(candidate, dict):
+            continue
+        content = candidate.get("content") or {}
+        if not isinstance(content, dict):
+            continue
+        parts = content.get("parts") or []
         answer_texts = [
             str(part.get("text", ""))
             for part in parts
@@ -199,7 +212,7 @@ def generate_text(prompt: str, model_name: str = None) -> str:
     Returns:
         response (str): Generated text
     """
-    model = model_name or _selected_model
+    model = str(model_name or "").strip() or str(_selected_model or "").strip()
     if get_text_provider() == "hermes" and not model:
         model = f"hermes:{get_hermes_model()}"
     if not model:
@@ -211,7 +224,7 @@ def generate_text(prompt: str, model_name: str = None) -> str:
         return _run_hermes_chat(prompt, model_name=_normalize_hermes_model(model)).strip()
 
     if _is_gemini_model(model):
-        return _generate_text_with_gemini(prompt, model)
+        return _generate_text_with_gemini(prompt, _normalize_gemini_model(model))
 
     response = _client().chat(
         model=model,

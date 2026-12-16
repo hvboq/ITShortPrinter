@@ -51,8 +51,12 @@ def remove_forbidden_choice_questions(script: str, article: dict | None) -> str:
         r"무엇을\s*선택|댓글|골라|고르|선택하(?:시|실|세요)",
         flags=re.IGNORECASE,
     )
-    sentences = re.findall(r"[^.!?。！？]+[.!?。！？]*", text)
-    kept = [sentence.strip() for sentence in sentences if not forced_choice.search(sentence)]
+    sentences = [
+        part.strip()
+        for part in re.split(r"(?<=[.!?。！？])\s+|(?<=[!?。！？])(?=\S)", text.strip())
+        if part.strip()
+    ]
+    kept = [sentence for sentence in sentences if not forced_choice.search(sentence)]
     return " ".join(kept).strip()
 
 

@@ -102,8 +102,11 @@ def upload_video(
     youtube_service=None,
 ) -> dict[str, Any]:
     """Upload a video through YouTube Data API v3 videos.insert."""
-    path = Path(video_path)
-    if not path.exists():
+    raw_video_path = str(video_path or "").strip()
+    if not raw_video_path:
+        raise FileNotFoundError("Upload video path is empty")
+    path = Path(raw_video_path)
+    if not path.is_file():
         raise FileNotFoundError(f"Upload video not found: {path}")
 
     _require_expected_channel_for_visibility(visibility, expected_channel_id)

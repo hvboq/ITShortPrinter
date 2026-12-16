@@ -208,22 +208,30 @@ def create_image_sequence(
         0.1,
     )
     clips = []
-
-    for clip_index, image_path in enumerate(selected_paths):
-        clip = ImageClip(image_path).set_duration(per_image_duration).set_fps(fps)
-        clip = _resize_to_shorts_frame(
-            clip,
-            image_path,
-            verbose=verbose,
-            info_callback=info_callback,
-        )
-        clip = _apply_subtle_motion(
-            clip,
-            clip_index=clip_index,
-            fps=fps,
-            motion_zoom=motion_zoom,
-        )
-        clips.append(clip)
+    try:
+        for clip_index, image_path in enumerate(selected_paths):
+            clip = ImageClip(image_path).set_duration(per_image_duration).set_fps(fps)
+            try:
+                clip = _resize_to_shorts_frame(
+                    clip,
+                    image_path,
+                    verbose=verbose,
+                    info_callback=info_callback,
+                )
+                clip = _apply_subtle_motion(
+                    clip,
+                    clip_index=clip_index,
+                    fps=fps,
+                    motion_zoom=motion_zoom,
+                )
+            except Exception:
+                _close_clip(clip)
+                raise
+            clips.append(clip)
+    except Exception:
+        for existing_clip in clips:
+            _close_clip(existing_clip)
+        raise
 
     return clips
 
@@ -379,11 +387,12 @@ def compose_short_video(
         afx,
     )
 
-    output_dir = os.path.dirname(output_path)
+    output_path_str = os.fspath(output_path)
+    output_dir = os.path.dirname(output_path_str)
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
-    tts_clip = AudioFileClip(tts_path)
+    tts_clip = AudioFileClip(os.fspath(tts_path))
     image_clips = []
     raw_background_clip = None
     background_clip = None
@@ -393,6 +402,7 @@ def compose_short_video(
     base_clip = None
     final_clip = None
     rendered_clip = None
+    temp_audiofile = os.path.splitext(output_path_str)[0] + "-temp-audio.m4a"
 
     try:
         image_clips = create_image_sequence(
@@ -412,7 +422,7 @@ def compose_short_video(
         )
 
         narration_clip = prepare_narration_audio(tts_clip, audio_fps=audio_fps)
-        raw_background_clip = AudioFileClip(background_music_path)
+        raw_background_clip = AudioFileClip(os.fspath(background_music_path))
         background_clip = prepare_background_music(
             raw_background_clip,
             duration=tts_clip.duration,
@@ -432,10 +442,13 @@ def compose_short_video(
             overlay_clips.append(title_overlay_clip)
         overlay_clips.extend(subtitle_clips or [])
 
-        rendered_clip = CompositeVideoClip(overlay_clips).set_fps(fps)
-        temp_audiofile = os.path.splitext(output_path)[0] + "-temp-audio.m4a"
+        rendered_clip = (
+            CompositeVideoClip(overlay_clips, size=SHORTS_FRAME_SIZE)
+            .set_duration(tts_clip.duration)
+            .set_fps(fps)
+        )
         rendered_clip.write_videofile(
-            output_path,
+            output_path_str,
             fps=fps,
             codec="libx264",
             audio_codec="aac",
@@ -447,7 +460,7 @@ def compose_short_video(
             temp_audiofile=temp_audiofile,
             remove_temp=True,
         )
-        return output_path
+        return output_path_str
     finally:
         for clip in [
             rendered_clip,
@@ -464,3 +477,8 @@ def compose_short_video(
             *image_clips,
         ]:
             _close_clip(clip)
+        if temp_audiofile and os.path.exists(temp_audiofile):
+            try:
+                os.remove(temp_audiofile)
+            except OSError:
+                pass

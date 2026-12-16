@@ -60,6 +60,16 @@ def get_provider_cache_path(provider: str) -> str:
 
     raise ValueError(f"Unsupported provider '{provider}'. Expected 'twitter' or 'youtube'.")
 
+def _read_json_dict(path: str) -> dict:
+    """Read a JSON object cache file, returning an empty dict on corrupt/non-dict data."""
+    try:
+        with open(path, 'r', encoding='utf-8') as file:
+            parsed = json.load(file)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def get_accounts(provider: str) -> List[dict]:
     """
     Gets the accounts from the cache.
@@ -80,17 +90,9 @@ def get_accounts(provider: str) -> List[dict]:
                 "accounts": []
             }, file, indent=4, ensure_ascii=False)
 
-    with open(cache_path, 'r', encoding='utf-8') as file:
-        parsed = json.load(file)
-
-        if parsed is None:
-            return []
-        
-        if 'accounts' not in parsed:
-            return []
-
-        # Get accounts dictionary
-        return parsed['accounts']
+    parsed = _read_json_dict(cache_path)
+    accounts = parsed.get('accounts', [])
+    return accounts if isinstance(accounts, list) else []
 
 def add_account(provider: str, account: dict) -> None:
     """
@@ -132,7 +134,11 @@ def remove_account(provider: str, account_id: str) -> None:
     accounts = get_accounts(provider)
 
     # Remove the account
-    accounts = [account for account in accounts if account['id'] != account_id]
+    accounts = [
+        account
+        for account in accounts
+        if not (isinstance(account, dict) and account.get('id') == account_id)
+    ]
 
     # Write the new accounts to the cache
     cache_path = get_provider_cache_path(provider)
@@ -157,11 +163,9 @@ def get_products() -> List[dict]:
                 "products": []
             }, file, indent=4, ensure_ascii=False)
 
-    with open(get_afm_cache_path(), 'r', encoding='utf-8') as file:
-        parsed = json.load(file)
-
-        # Get the products
-        return parsed["products"]
+    parsed = _read_json_dict(get_afm_cache_path())
+    products = parsed.get("products", [])
+    return products if isinstance(products, list) else []
     
 def add_product(product: dict) -> None:
     """
@@ -219,8 +223,7 @@ def get_processed_news_urls() -> List[str]:
     """
     _ensure_news_cache()
 
-    with open(get_news_cache_path(), 'r', encoding='utf-8') as file:
-        parsed = json.load(file) or {}
+    parsed = _read_json_dict(get_news_cache_path())
 
     urls = parsed.get("processed_urls", [])
     if not isinstance(urls, list):
@@ -244,8 +247,7 @@ def mark_news_processed(url: str) -> None:
 
     _ensure_news_cache()
 
-    with open(get_news_cache_path(), 'r', encoding='utf-8') as file:
-        parsed = json.load(file) or {}
+    parsed = _read_json_dict(get_news_cache_path())
 
     processed_urls = parsed.get("processed_urls", [])
     if not isinstance(processed_urls, list):
@@ -271,8 +273,7 @@ def save_latest_news_candidates(candidates: List[dict]) -> None:
     """
     _ensure_news_cache()
 
-    with open(get_news_cache_path(), 'r', encoding='utf-8') as file:
-        parsed = json.load(file) or {}
+    parsed = _read_json_dict(get_news_cache_path())
 
     parsed["latest_candidates"] = candidates
 
@@ -288,8 +289,7 @@ def get_latest_news_candidates() -> List[dict]:
     """
     _ensure_news_cache()
 
-    with open(get_news_cache_path(), 'r', encoding='utf-8') as file:
-        parsed = json.load(file) or {}
+    parsed = _read_json_dict(get_news_cache_path())
 
     candidates = parsed.get("latest_candidates", [])
     if not isinstance(candidates, list):
