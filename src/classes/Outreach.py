@@ -10,10 +10,12 @@ import yagmail
 import requests
 import subprocess
 import platform
+from pathlib import Path
 
 from cache import *
 from status import *
 from config import *
+from utils import safe_extract_zip, validate_http_url
 
 # Default timeout (seconds) for outbound HTTP calls so a slow or unresponsive
 # host cannot hang the outreach run indefinitely.
@@ -78,13 +80,11 @@ class Outreach:
             info("=> Scraper already unzipped. Skipping unzip.")
             return
 
+        validate_http_url(zip_link)
         r = requests.get(zip_link, timeout=HTTP_TIMEOUT)
-        z = zipfile.ZipFile(io.BytesIO(r.content))
-        for member in z.namelist():
-            if ".." in member or member.startswith("/"):
-                warning(f"Skipping suspicious path in archive: {member}")
-                continue
-            z.extract(member)
+        r.raise_for_status()
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            safe_extract_zip(zf, Path.cwd())
 
     def build_scraper(self) -> None:
         """
@@ -117,12 +117,14 @@ class Outreach:
 
         os.replace(built_binary, binary_name)
 
-    def run_scraper_with_args_for_30_seconds(self, args: str, timeout=300) -> None:
+    def run_scraper_with_args_for_30_seconds(
+        self, args: list[str] | tuple[str, ...] | str, timeout=300
+    ) -> None:
         """
         Run the scraper with the specified arguments for 30 seconds.
 
         Args:
-            args (str): The arguments to run the scraper with.
+            args (list[str] | tuple[str, ...] | str): The arguments to run the scraper with.
             timeout (int): The time to run the scraper for.
 
         Returns:
@@ -134,7 +136,13 @@ class Outreach:
             if platform.system() == "Windows"
             else "google-maps-scraper"
         )
-        command = [os.path.join(os.getcwd(), binary_name)] + shlex.split(args)
+        if isinstance(args, str):
+            arg_list = shlex.split(args)
+        elif isinstance(args, (list, tuple)):
+            arg_list = [str(arg) for arg in args]
+        else:
+            raise TypeError(f"Expected args to be str, list, or tuple, got {type(args).__name__}")
+        command = [os.path.join(os.getcwd(), binary_name)] + arg_list
         try:
             scraper_process = subprocess.run(command, timeout=float(timeout))
 
@@ -230,7 +238,8 @@ class Outreach:
 
         # Run
         self.run_scraper_with_args_for_30_seconds(
-            f'-input niche.txt -results "{output_path}"', timeout=get_scraper_timeout()
+            ["-input", "niche.txt", "-results", str(output_path)],
+            timeout=get_scraper_timeout(),
         )
 
         if not os.path.exists(output_path):

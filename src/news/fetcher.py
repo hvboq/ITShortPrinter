@@ -4,7 +4,7 @@ import html
 import re
 import time
 import urllib.request
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -104,6 +104,11 @@ def parse_rss(xml_text: str, source_id: str, source_name: str, source_tier: str,
 
 
 def fetch_rss(url: str, source_id: str, source_name: str, source_tier: str, timeout: int = 20) -> list[dict]:
+    if not isinstance(url, str):
+        raise ValueError(f"Unsupported RSS URL (expected http or https with host): {url!r}")
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Unsupported RSS URL (expected http or https with host): {url!r}")
     request = urllib.request.Request(url, headers={"User-Agent": "PersonalTechNewsBot/0.1 (+local personal use)"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         xml_text = response.read().decode("utf-8", errors="replace")

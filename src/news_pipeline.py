@@ -269,12 +269,12 @@ class NewsPipeline:
         return selected_articles
 
     def _get(self, url: str, timeout: int = 20) -> requests.Response:
-        try:
-            return self.session.get(url, timeout=timeout)
-        except requests.exceptions.SSLError:
-            warning(f"SSL verification failed for {url}; retrying without certificate verification.")
-            requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
-            return self.session.get(url, timeout=timeout, verify=False)
+        if not isinstance(url, str):
+            raise ValueError(f"Unsupported URL (expected http or https with host): {url!r}")
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"Unsupported URL (expected http or https with host): {url!r}")
+        return self.session.get(url, timeout=timeout)
 
     @staticmethod
     def _escape_unsupported_xml_entities(xml_text: str) -> str:

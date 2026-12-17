@@ -1,8 +1,11 @@
 import os
 import random
+import shutil
+import stat
 import zipfile
 import platform
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.parse import urlparse
 
 from status import *
 from config import *
@@ -79,6 +82,88 @@ def rem_temp_files() -> None:
             os.remove(entry.path)
 
 
+def validate_http_url(url: str) -> str:
+    """Validate that a URL uses an http or https scheme with a non-empty host."""
+    if not isinstance(url, str):
+        raise ValueError(f"Unsupported URL (expected http or https with host): {url!r}")
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Unsupported URL (expected http or https with host): {url!r}")
+    return url
+
+
+def _validate_zip_member(info: zipfile.ZipInfo, dest_root: Path) -> tuple[Path, bool]:
+    """Validate a single ZipInfo entry against path traversal and symlink escapes."""
+    name = info.filename
+    if not name or not name.strip() or "\x00" in name:
+        raise ValueError(f"Unsafe ZIP entry name: {name!r}")
+
+    if stat.S_ISLNK(info.external_attr >> 16):
+        raise ValueError(f"Refusing symlink in ZIP archive: {name!r}")
+
+    if os.path.isabs(name) or name.startswith(("/", "\\")):
+        raise ValueError(f"Refusing absolute path in ZIP archive: {name!r}")
+
+    normalized = name.replace("\\", "/")
+    raw_parts = normalized.split("/")
+    if ".." in raw_parts:
+        raise ValueError(f"Refusing path traversal in ZIP archive: {name!r}")
+
+    is_dir = info.is_dir() or normalized.endswith("/")
+    parts = [part for part in raw_parts if part not in ("", ".")]
+    if not parts:
+        if is_dir:
+            return dest_root, True
+        raise ValueError(f"Unsafe ZIP entry name: {name!r}")
+
+    # Check both host Path.drive and PureWindowsPath.drive plus ':' so drive-prefixed
+    # entries (e.g. C:evil) are rejected consistently on Linux and Windows.
+    if Path(name).drive or PureWindowsPath(name).drive or ":" in parts[0]:
+        raise ValueError(f"Refusing drive-prefixed path in ZIP archive: {name!r}")
+
+    target_path = (dest_root / Path(*parts)).resolve()
+    if not target_path.is_relative_to(dest_root):
+        raise ValueError(f"ZIP entry escapes destination directory: {name!r}")
+
+    if not is_dir and target_path == dest_root:
+        raise ValueError(f"Unsafe ZIP entry target: {name!r}")
+
+    return target_path, is_dir
+
+
+def safe_extract_zip(
+    zf: zipfile.ZipFile,
+    dest_dir: str | Path,
+    allowed_extensions: tuple[str, ...] | None = None,
+) -> list[Path]:
+    """Validate all ZIP entries before extracting safely under dest_dir."""
+    dest_root = Path(dest_dir).resolve()
+    validated = [
+        (info, *_validate_zip_member(info, dest_root))
+        for info in zf.infolist()
+    ]
+
+    extracted: list[Path] = []
+    for info, target_path, is_dir in validated:
+        if allowed_extensions is not None:
+            if is_dir:
+                continue
+            if not target_path.name.lower().endswith(allowed_extensions):
+                warning(f"Skipping non-audio file in archive: {info.filename}")
+                continue
+        elif is_dir:
+            if target_path != dest_root:
+                target_path.mkdir(parents=True, exist_ok=True)
+            continue
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, open(target_path, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        extracted.append(target_path)
+
+    return extracted
+
+
 def fetch_songs() -> None:
     """
     Downloads songs into songs/ directory to use with geneated videos.
@@ -113,6 +198,7 @@ def fetch_songs() -> None:
 
         for download_url in download_urls:
             try:
+                validate_http_url(download_url)
                 import requests
 
                 response = requests.get(download_url, timeout=60)
@@ -123,20 +209,15 @@ def fetch_songs() -> None:
 
                 SAFE_EXTENSIONS = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac")
                 with zipfile.ZipFile(archive_path, "r") as zf:
-                    for member in zf.namelist():
-                        basename = os.path.basename(member)
-                        if not basename or not basename.lower().endswith(SAFE_EXTENSIONS):
-                            warning(f"Skipping non-audio file in archive: {member}")
-                            continue
-                        if ".." in member or member.startswith("/"):
-                            warning(f"Skipping suspicious path in archive: {member}")
-                            continue
-                        zf.extract(member, files_dir)
+                    safe_extract_zip(zf, files_dir, allowed_extensions=SAFE_EXTENSIONS)
 
                 downloaded = True
                 break
             except Exception as err:
                 warning(f"Failed to fetch songs from {download_url}: {err}")
+            finally:
+                if os.path.exists(archive_path):
+                    os.remove(archive_path)
 
         if not downloaded:
             raise RuntimeError(
