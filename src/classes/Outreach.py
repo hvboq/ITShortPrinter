@@ -191,14 +191,16 @@ class Outreach:
 
         if email:
             print(f"=> Setting email {email} for website {website}")
-            with open(output_file, "r", newline="", errors="ignore") as csvfile:
+            with open(output_file, "r", encoding="utf-8", newline="", errors="ignore") as csvfile:
                 csvreader = csv.reader(csvfile)
                 items = list(csvreader)
                 items[index].append(email)
 
-            with open(output_file, "w", newline="", errors="ignore") as csvfile:
+            with open(output_file, "w", encoding="utf-8", newline="", errors="ignore") as csvfile:
                 csvwriter = csv.writer(csvfile)
                 csvwriter.writerows(items)
+
+        return email
 
     def start(self) -> None:
         """
@@ -265,10 +267,12 @@ class Outreach:
                 if website != "":
                     test_r = requests.get(website, timeout=HTTP_TIMEOUT)
                     if test_r.status_code == 200:
-                        self.set_email_for_website(index, website, output_path)
+                        extracted_email = self.set_email_for_website(
+                            index, website, output_path
+                        )
 
                         # Send emails using the existing SMTP connection
-                        receiver_email = item.split(",")[-1]
+                        receiver_email = extracted_email or item.split(",")[-1]
 
                         if "@" not in receiver_email:
                             warning(f" => No email provided. Skipping...")

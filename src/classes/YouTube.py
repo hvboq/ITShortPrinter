@@ -271,17 +271,40 @@ class YouTube:
         if not raw:
             return {}
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.MULTILINE).strip()
-        candidates = [raw]
-        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
-        if match:
-            candidates.append(match.group(0))
-        for candidate in candidates:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(raw):
+            if ch != "{":
+                continue
             try:
-                parsed = json.loads(candidate)
-                return parsed if isinstance(parsed, dict) else {}
+                parsed, _ = decoder.raw_decode(raw, idx)
+                if isinstance(parsed, dict):
+                    return parsed
             except json.JSONDecodeError:
                 continue
         return {}
+
+    def _extract_json_array(self, text: str) -> list:
+        """Best-effort extraction for an embedded JSON array in LLM output."""
+        raw = str(text or "").strip()
+        if not raw:
+            return []
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(raw):
+            if ch != "[":
+                continue
+            try:
+                parsed, _ = decoder.raw_decode(raw, idx)
+                if isinstance(parsed, list):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+        return []
 
     def _persist_script_review(self, original_script: str, review_response: str, review_data: dict, final_script: str) -> None:
         """Save post-generation script review artifacts for daily quality review."""
@@ -415,7 +438,7 @@ class YouTube:
             return revised
         return script
 
-    def generate_script(self) -> str:
+    def generate_script(self, _attempt: int = 1, _max_attempts: int = 3) -> str:
         """
         Generate a script for a video, depending on the subject of the video, the number of paragraphs, and the AI model.
 
@@ -457,7 +480,11 @@ class YouTube:
 
         if not completion:
             error("The generated script is empty.")
-            return
+            if _attempt >= _max_attempts:
+                raise RuntimeError(
+                    f"Generated script was empty after {_max_attempts} attempts."
+                )
+            return self.generate_script(_attempt=_attempt + 1, _max_attempts=_max_attempts)
 
         quality_warnings = script_quality_warnings(completion)
         if quality_warnings:
@@ -467,9 +494,15 @@ class YouTube:
         completion = self.review_script_with_local_ollama(completion)
 
         if len(completion) > 5000:
+            if _attempt >= _max_attempts:
+                raise RuntimeError(
+                    f"Generated script exceeded 5000 characters after {_max_attempts} attempts."
+                )
             if get_verbose():
-                warning("Generated Script is too long. Retrying...")
-            return self.generate_script()
+                warning(
+                    f"Generated Script is too long (attempt {_attempt}/{_max_attempts}). Retrying..."
+                )
+            return self.generate_script(_attempt=_attempt + 1, _max_attempts=_max_attempts)
 
         self.script = completion
 
@@ -577,15 +610,8 @@ class YouTube:
             if isinstance(obj.get("image_prompts"), list):
                 image_prompts = obj["image_prompts"]
             else:
-                # Fall back to the first JSON array embedded in the text.
-                match = re.search(r"\[.*\]", completion, flags=re.DOTALL)
-                if match:
-                    try:
-                        candidate = json.loads(match.group(0))
-                        if isinstance(candidate, list):
-                            image_prompts = candidate
-                    except json.JSONDecodeError:
-                        image_prompts = []
+                # Fall back to the first valid JSON array embedded in the text.
+                image_prompts = self._extract_json_array(completion)
 
         if not isinstance(image_prompts, list):
             image_prompts = []
@@ -805,7 +831,7 @@ class YouTube:
 
         if os.path.exists(cache):
             try:
-                with open(cache, "r") as file:
+                with open(cache, "r", encoding="utf-8") as file:
                     previous_json = json.loads(file.read() or "{}")
             except json.JSONDecodeError:
                 previous_json = {}
@@ -842,8 +868,8 @@ class YouTube:
             account_data["videos"] = videos
         videos.append(video)
 
-        with open(cache, "w") as f:
-            f.write(json.dumps(previous_json))
+        with open(cache, "w", encoding="utf-8") as f:
+            f.write(json.dumps(previous_json, ensure_ascii=False))
 
     def _split_script_for_subtitles(self, text: str, max_chars: int = 34) -> List[str]:
         """Split a Korean narration script into short subtitle chunks."""
@@ -1018,8 +1044,11 @@ class YouTube:
         transcriber = assemblyai.Transcriber(config=config)
         transcript = transcriber.transcribe(audio_path)
         subtitles = youtube_subtitles.normalize_subtitle_text(transcript.export_subtitles_srt())
+        if not subtitles.strip():
+            raise RuntimeError("AssemblyAI returned empty subtitles.")
 
         srt_path = os.path.join(ROOT_DIR, ".mp", str(uuid4()) + ".srt")
+        os.makedirs(os.path.dirname(srt_path), exist_ok=True)
 
         with open(srt_path, "w", encoding="utf-8") as file:
             file.write(subtitles)
@@ -1065,7 +1094,8 @@ class YouTube:
         segments, _ = model.transcribe(audio_path, vad_filter=True)
 
         lines = []
-        for idx, segment in enumerate(segments, start=1):
+        cue_index = 0
+        for segment in segments:
             start = self._format_srt_timestamp(segment.start)
             end = self._format_srt_timestamp(segment.end)
             text = youtube_subtitles.normalize_subtitle_text(str(segment.text).strip())
@@ -1073,13 +1103,18 @@ class YouTube:
             if not text:
                 continue
 
-            lines.append(str(idx))
+            cue_index += 1
+            lines.append(str(cue_index))
             lines.append(f"{start} --> {end}")
             lines.append(text)
             lines.append("")
 
+        if not lines:
+            raise RuntimeError("Local Whisper returned no subtitle segments.")
+
         subtitles = "\n".join(lines)
         srt_path = os.path.join(ROOT_DIR, ".mp", str(uuid4()) + ".srt")
+        os.makedirs(os.path.dirname(srt_path), exist_ok=True)
         with open(srt_path, "w", encoding="utf-8") as file:
             file.write(subtitles)
 
@@ -1096,7 +1131,15 @@ class YouTube:
         title = re.sub(r"\s+", " ", title).strip(" .")
         if not title:
             title = "오늘의 IT 핵심 이슈"
-        return f"{title[:56].rstrip(' .')}.mp4"
+        stem = title[:56].rstrip(" .") or "오늘의 IT 핵심 이슈"
+        reserved_names = {
+            "CON", "PRN", "AUX", "NUL",
+            *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10)),
+        }
+        if stem.split(".", 1)[0].upper() in reserved_names:
+            stem = f"{stem}_"
+        return f"{stem}.mp4"
 
     def combine(self) -> str:
         """
@@ -1153,6 +1196,19 @@ class YouTube:
         Returns:
             path (str): The path to the generated MP4 File.
         """
+        # Reset per-video state so reusing a YouTube instance does not leak
+        # prior images, scripts, metadata, subtitle paths, or placeholder flags.
+        self.subject = ""
+        self.script = ""
+        self.metadata = {}
+        self.tts_path = ""
+        self.video_path = ""
+        self.images = []
+        self.image_prompts = []
+        self.subtitles_path = ""
+        self.has_placeholder_visuals = False
+        self.placeholder_visual_reasons = []
+
         # Generate the Topic
         self.generate_topic()
 
@@ -1281,16 +1337,18 @@ class YouTube:
         Returns:
             videos (List[dict]): The uploaded videos.
         """
-        if not os.path.exists(get_youtube_cache_path()):
+        cache = get_youtube_cache_path()
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        if not os.path.exists(cache):
             # Create the cache file
-            with open(get_youtube_cache_path(), "w") as file:
-                json.dump({"accounts": []}, file, indent=4)
+            with open(cache, "w", encoding="utf-8") as file:
+                json.dump({"accounts": []}, file, indent=4, ensure_ascii=False)
             return []
 
         videos = []
         # Read the cache file
         try:
-            with open(get_youtube_cache_path(), "r") as file:
+            with open(cache, "r", encoding="utf-8") as file:
                 previous_json = json.loads(file.read() or "{}")
         except json.JSONDecodeError:
             previous_json = {}

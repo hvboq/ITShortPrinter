@@ -1,4 +1,5 @@
 import math
+import os
 import re
 
 from PIL import Image, ImageDraw, ImageFont
@@ -56,8 +57,8 @@ def split_script_for_subtitles(text: str, max_chars: int = 34) -> list[str]:
             candidate = f"{current} {word}".strip()
             if current and len(candidate) > max_chars:
                 chunks.append(current)
-                current = word
-            elif len(word) > max_chars and not current:
+                current = ""
+            if len(word) > max_chars and not current:
                 for idx in range(0, len(word), max_chars):
                     part = word[idx : idx + max_chars]
                     if len(part) == max_chars:
@@ -65,7 +66,7 @@ def split_script_for_subtitles(text: str, max_chars: int = 34) -> list[str]:
                     else:
                         current = part
             else:
-                current = candidate
+                current = f"{current} {word}".strip()
         if current:
             chunks.append(current)
 
@@ -223,7 +224,11 @@ def write_script_srt(
     max_chars: int = 24,
 ) -> str:
     """Write deterministic SRT subtitles from a narration script."""
-    with open(srt_path, "w", encoding="utf-8") as file:
+    path_str = os.fspath(srt_path)
+    parent = os.path.dirname(path_str)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path_str, "w", encoding="utf-8") as file:
         file.write(
             build_script_srt_content(
                 script,
@@ -231,32 +236,54 @@ def write_script_srt(
                 max_chars=max_chars,
             )
         )
-    return srt_path
+    return path_str
 
 
 def parse_srt_timestamp(timestamp: str) -> float:
-    """Parse an SRT timestamp into seconds."""
-    hours, minutes, rest = timestamp.split(":")
-    seconds, millis = rest.split(",")
+    """Parse an SRT or WebVTT timestamp into seconds."""
+    token = str(timestamp or "").strip().split()[0]
+    parts = token.split(":")
+    if len(parts) == 3:
+        hours, minutes, rest = parts
+    elif len(parts) == 2:
+        hours = "0"
+        minutes, rest = parts
+    else:
+        raise ValueError(f"Invalid SRT timestamp: {timestamp!r}")
+    if "," in rest:
+        seconds, millis = rest.split(",", 1)
+    elif "." in rest:
+        seconds, millis = rest.split(".", 1)
+    else:
+        seconds, millis = rest, "0"
+    millis_padded = (millis + "000")[:3]
     return (
         int(hours) * 3600
         + int(minutes) * 60
         + int(seconds)
-        + int(millis) / 1000.0
+        + int(millis_padded) / 1000.0
     )
 
 
 def parse_srt_entries(srt_path: str) -> list[tuple[float, float, str]]:
     """Parse SRT entries into (start, end, text) tuples."""
-    with open(srt_path, "r", encoding="utf-8") as file:
+    with open(os.fspath(srt_path), "r", encoding="utf-8-sig") as file:
         content = file.read().strip()
     entries = []
     for block in re.split(r"\n\s*\n", content):
         lines = [line.strip() for line in block.splitlines() if line.strip()]
-        if len(lines) < 3 or "-->" not in lines[1]:
+        if not lines:
             continue
-        start_raw, end_raw = [part.strip() for part in lines[1].split("-->", 1)]
-        text = normalize_subtitle_text("\n".join(lines[2:]))
+        if len(lines) >= 3 and "-->" in lines[1]:
+            timing_line = lines[1]
+            text_lines = lines[2:]
+        elif len(lines) >= 2 and "-->" in lines[0]:
+            timing_line = lines[0]
+            text_lines = lines[1:]
+        else:
+            continue
+        start_raw, end_raw = [part.strip() for part in timing_line.split("-->", 1)]
+        text = normalize_subtitle_text("\n".join(text_lines))
         entries.append((parse_srt_timestamp(start_raw), parse_srt_timestamp(end_raw), text))
     return entries
 
@@ -279,11 +306,12 @@ def _wrap_text_by_pixels(draw, text: str, font, max_width: int, stroke_width: in
     current = ""
     for word in words:
         candidate = f"{current} {word}".strip()
-        if not current or _text_width(draw, candidate, font, stroke_width) <= max_width:
+        if _text_width(draw, candidate, font, stroke_width) <= max_width:
             current = candidate
             continue
 
-        lines.append(current)
+        if current:
+            lines.append(current)
         current = word
         while _text_width(draw, current, font, stroke_width) > max_width and len(current) > 1:
             split_at = len(current) - 1
@@ -400,7 +428,7 @@ def render_subtitle_image(
 def create_subtitle_clips(srt_path: str, font_path: str) -> list:
     """Create MoviePy ImageClips for subtitles without ImageMagick TextClip."""
     import numpy as np
-    from moviepy.editor import ImageClip, vfx
+    from moviepy.editor import ImageClip
 
     clips = []
     for start, end, text in parse_srt_entries(srt_path):
@@ -414,7 +442,7 @@ def create_subtitle_clips(srt_path: str, font_path: str) -> list:
             .set_position(("center", 1280))
         )
         if fade_seconds > 0:
-            clip = clip.fx(vfx.fadein, fade_seconds).fx(vfx.fadeout, fade_seconds)
+            clip = clip.crossfadein(fade_seconds).crossfadeout(fade_seconds)
         clips.append(clip)
     return clips
 
@@ -482,7 +510,7 @@ def render_title_overlay_image(
 def create_title_overlay_clip(text: str, font_path: str, duration: float):
     """Create an intro title overlay that avoids covering the whole video."""
     import numpy as np
-    from moviepy.editor import ImageClip, vfx
+    from moviepy.editor import ImageClip
 
     display_duration = title_overlay_display_duration(duration)
     fade_seconds = min(TITLE_OVERLAY_FADE_SECONDS, display_duration / 3)
@@ -494,5 +522,5 @@ def create_title_overlay_clip(text: str, font_path: str, duration: float):
         .set_position(("center", 0))
     )
     if fade_seconds > 0:
-        clip = clip.fx(vfx.fadein, fade_seconds).fx(vfx.fadeout, fade_seconds)
+        clip = clip.crossfadein(fade_seconds).crossfadeout(fade_seconds)
     return clip

@@ -255,7 +255,8 @@ def upload_manifest_with_api(
 
     for item in data:
         rank = item["rank"]
-        video_path = str(Path(item.get("video_path", "")).resolve())
+        raw_video_path = str(item.get("video_path") or "").strip()
+        video_path = str(Path(raw_video_path).resolve()) if raw_video_path else ""
         if _quality_failed(item):
             result = _skip_quality_failed_result(item, video_path)
             results.append(result)
@@ -275,14 +276,16 @@ def upload_manifest_with_api(
             )
             continue
 
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
         title = clean_title(
-            item.get("metadata", {}).get("title") or item.get("article_title")
+            metadata.get("title") or item.get("article_title")
         )
         if not title:
             raise ValueError(f"Rank {rank} has no safe human-readable title")
-        video_path = str(Path(item["video_path"]).resolve())
+        if not video_path:
+            raise FileNotFoundError(f"Rank {rank} has no video_path configured")
         desc = build_upload_description(
-            item.get("metadata", {}).get("description") or "",
+            metadata.get("description") or "",
             item.get("article_url"),
         )
         with file_lock(UPLOAD_HISTORY_LOCK):

@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import os
 import struct
 import subprocess
@@ -16,12 +17,13 @@ EDGE_DEFAULT_VOICE = "ko-KR-SunHiNeural"
 def _run_async(coro):
     """Run an async coroutine from sync code."""
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
 
-    # This path is uncommon in the CLI, but keeps the helper safe if called from an existing loop.
-    return loop.run_until_complete(coro)
+    # An event loop is already running on this thread; run the coroutine on a fresh loop in a worker thread.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coro).result()
 
 
 def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
@@ -69,34 +71,38 @@ class TTS:
             )
 
     def synthesize(self, text, output_file=os.path.join(ROOT_DIR, ".mp", "audio.wav")):
-        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+        output_path = os.fspath(output_file)
+        output_dir = os.path.dirname(output_path)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
 
         if self._provider == "silent":
-            return self._synthesize_silent(text, output_file)
+            return self._synthesize_silent(text, output_path)
 
         if self._provider == "edge":
-            return self._synthesize_edge(text, output_file)
+            return self._synthesize_edge(text, output_path)
 
         import soundfile as sf
 
-        audio = self._model.generate(text, voice=self._voice)
-        sf.write(output_file, audio, KITTEN_SAMPLE_RATE)
-        return output_file
+        audio = self._model.generate(str(text or ""), voice=self._voice)
+        sf.write(output_path, audio, KITTEN_SAMPLE_RATE)
+        return output_path
 
     def _synthesize_silent(self, text, output_file):
         # Useful for smoke tests when KittenTTS and its heavy dependency chain are not installed.
         # Keep duration long enough for MoviePy/STT code paths to receive a valid non-empty WAV.
-        duration_seconds = max(1.0, min(10.0, len(text) / 12.0))
+        output_path = os.fspath(output_file)
+        duration_seconds = max(1.0, min(10.0, len(str(text or "")) / 12.0))
         frame_count = int(KITTEN_SAMPLE_RATE * duration_seconds)
         silence_frame = struct.pack("<h", 0)
 
-        with wave.open(output_file, "wb") as wav_file:
+        with wave.open(output_path, "wb") as wav_file:
             wav_file.setnchannels(1)
             wav_file.setsampwidth(2)
             wav_file.setframerate(KITTEN_SAMPLE_RATE)
             wav_file.writeframes(silence_frame * frame_count)
 
-        return output_file
+        return output_path
 
     def _synthesize_edge(self, text, output_file):
         """Generate Korean speech via Microsoft Edge TTS and convert it to WAV for MoviePy."""
@@ -107,7 +113,8 @@ class TTS:
                 "edge-tts is required for tts_provider='edge'. Install it with: python -m pip install edge-tts"
             ) from exc
 
-        voice = self._voice or EDGE_DEFAULT_VOICE
+        output_path = os.fspath(output_file)
+        voice = str(self._voice or "").strip() or EDGE_DEFAULT_VOICE
         if not voice.startswith("ko-"):
             voice = EDGE_DEFAULT_VOICE
 
@@ -115,10 +122,10 @@ class TTS:
             mp3_path = tmp.name
 
         try:
-            communicate = edge_tts.Communicate(text, voice)
+            communicate = edge_tts.Communicate(str(text or ""), voice)
             _run_async(communicate.save(mp3_path))
-            _convert_audio_to_wav(mp3_path, output_file)
+            _convert_audio_to_wav(mp3_path, output_path)
         finally:
             Path(mp3_path).unlink(missing_ok=True)
 
-        return output_file
+        return output_path

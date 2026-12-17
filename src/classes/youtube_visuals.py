@@ -321,7 +321,7 @@ def _persist_local_image(source: Path, images: list[str], provider_label: str) -
 
 
 def consume_hermes_queued_image(images: list[str]) -> str | None:
-    """Move the next Hermes-generated queued image into .mp for MoviePy consumption."""
+    """Move the next valid Hermes-generated queued image into .mp for MoviePy consumption."""
     queue_dir = Path(os.environ.get(
         "HERMES_IMAGE_QUEUE_DIR",
         str(Path(ROOT_DIR) / ".mp" / "hermes_images" / "queue"),
@@ -333,16 +333,36 @@ def consume_hermes_queued_image(images: list[str]) -> str | None:
         path for path in queue_dir.iterdir()
         if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
     )
-    if not candidates:
-        return None
+    for source in candidates:
+        try:
+            image_path = _persist_local_image(source, images, "queued Hermes")
+        except Exception as exc:  # noqa: BLE001 - quarantine corrupt queued image and continue
+            warning(f'Skipping unreadable queued Hermes image "{source}": {type(exc).__name__}: {exc}')
+            try:
+                shutil.move(str(source), str(source.with_suffix(source.suffix + ".corrupt")))
+            except OSError:
+                try:
+                    source.unlink()
+                except OSError:
+                    pass
+            continue
+        try:
+            source.unlink()
+        except OSError:
+            shutil.move(str(source), str(source.with_suffix(source.suffix + ".used")))
+        return image_path
+    return None
 
-    source = candidates[0]
-    image_path = _persist_local_image(source, images, "queued Hermes")
+
+def _parse_hermes_image_timeout() -> int:
+    raw = os.environ.get("HERMES_IMAGE_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return 600
     try:
-        source.unlink()
-    except OSError:
-        shutil.move(str(source), str(source.with_suffix(source.suffix + ".used")))
-    return image_path
+        value = int(raw)
+    except ValueError:
+        return 600
+    return value if value > 0 else 600
 
 
 def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
@@ -358,7 +378,7 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
     hermes_cmd = os.environ.get("HERMES_CLI", "hermes")
     provider = os.environ.get("HERMES_IMAGE_PROVIDER", "openai-codex")
     model = os.environ.get("HERMES_IMAGE_MODEL", "gpt-5.6-sol")
-    timeout = int(os.environ.get("HERMES_IMAGE_TIMEOUT_SECONDS", "600"))
+    timeout = _parse_hermes_image_timeout()
     request = (
         "Generate one vertical 9:16 YouTube Shorts background image for this Korean IT news prompt. "
         "Use the image_generate tool. Do not include logos, readable text, watermarks, or UI. "
@@ -381,6 +401,8 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
             ],
             cwd=ROOT_DIR,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -399,8 +421,16 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
         if not candidate or candidate.startswith("http://") or candidate.startswith("https://"):
             continue
         path = Path(candidate)
-        if path.exists() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-            return _persist_local_image(path, images, "Hermes CLI generated")
+        if not path.is_absolute():
+            root_candidate = Path(ROOT_DIR) / path
+            if root_candidate.is_file():
+                path = root_candidate
+        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            try:
+                return _persist_local_image(path, images, "Hermes CLI generated")
+            except Exception as exc:  # noqa: BLE001 - continue scanning output lines or fall back
+                warning(f'Hermes CLI image "{path}" could not be read: {type(exc).__name__}: {exc}')
+                continue
 
     warning(f"Hermes CLI image generation did not return a local image path: {output[-1000:]}")
     return None

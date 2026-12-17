@@ -147,8 +147,8 @@ def _collect_ranked_news_from_pipeline(limit: int) -> list[dict]:
     pipeline = NewsPipeline(config=config)
     return _filter_channel_scope([
         _advanced_article_to_ranked_dict(article)
-        for article in pipeline.collect_ranked_articles()[:limit]
-    ])
+        for article in pipeline.collect_ranked_articles()
+    ])[:limit]
 
 
 def collect_ranked_news(sources: list[dict] | None = None, limit: int = 20) -> list[dict]:

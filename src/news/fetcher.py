@@ -10,12 +10,36 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 
+_CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", flags=re.DOTALL)
+_ILLEGAL_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_UNSUPPORTED_XML_ENTITY_RE = re.compile(
+    r"&(?!amp;|lt;|gt;|apos;|quot;|#[0-9]+;|#x[0-9a-fA-F]+;)"
+)
+
+
 def _escape_unsupported_xml_entities(xml_text: str) -> str:
-    return re.sub(
-        r"&(?!amp;|lt;|gt;|apos;|quot;|#[0-9]+;|#x[0-9a-fA-F]+;)",
-        "&amp;",
-        xml_text,
-    )
+    cleaned = _ILLEGAL_XML_CTRL_RE.sub("", str(xml_text or "")).lstrip("\ufeff \t\r\n")
+    parts = _CDATA_SPLIT_RE.split(cleaned)
+    for index in range(0, len(parts), 2):
+        parts[index] = _UNSUPPORTED_XML_ENTITY_RE.sub("&amp;", parts[index])
+    return "".join(parts)
+
+
+def _atom_entry_link(item: ET.Element) -> str:
+    links = item.findall("{http://www.w3.org/2005/Atom}link")
+    if not links:
+        links = item.findall("link")
+    fallback = ""
+    for link_el in links:
+        href = (link_el.attrib.get("href") or "").strip()
+        if not href:
+            continue
+        rel = (link_el.attrib.get("rel") or "alternate").strip().lower()
+        if rel == "alternate":
+            return href
+        if not fallback:
+            fallback = href
+    return fallback
 
 
 def _text(element: ET.Element | None, default: str = "") -> str:
@@ -52,8 +76,7 @@ def parse_rss(xml_text: str, source_id: str, source_name: str, source_tier: str,
         title = _child_text(item, "title")
         link = _child_text(item, "link")
         if not link:
-            atom_link = item.find("{http://www.w3.org/2005/Atom}link")
-            link = atom_link.attrib.get("href", "") if atom_link is not None else ""
+            link = _atom_entry_link(item)
         if link:
             link = urljoin(base_url, link.strip())
         excerpt = _child_text(item, "description") or _child_text(item, "summary") or _child_text(item, "content")
