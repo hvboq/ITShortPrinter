@@ -1,7 +1,9 @@
 wheel
 termcolor
 schedule
-requests
+requests>=2.33.0
+urllib3>=2.8.0
+certifi>=2026.10.18
 kittentts @ https://github.com/KittenML/KittenTTS/releases/download/0.8.1/kittentts-0.8.1-py3-none-any.whl
 soundfile
 prettytable
@@ -12,7 +14,7 @@ ollama
 edge-tts
 moviepy<2
 numpy
-Pillow>=10.0.0
+Pillow>=13.0.0
 yagmail
 assemblyai
 faster-whisper
