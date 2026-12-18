@@ -2,17 +2,20 @@ import importlib
 import io
 import os
 import shlex
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import requests
+from PIL import Image
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = PROJECT_ROOT / "src"
@@ -37,6 +40,7 @@ _ensure_optional_stub("yagmail", {"SMTP": object})
 
 import news_pipeline
 import utils
+from classes import youtube_visuals
 from classes.Outreach import Outreach
 from news.fetcher import fetch_rss
 from news_pipeline import NewsPipeline
@@ -85,7 +89,10 @@ class NewsPipelineSecurityTests(unittest.TestCase):
                 pipeline._get("https://example.com/feed.xml")
 
         pipeline.session.get.assert_called_once_with(
-            "https://example.com/feed.xml", timeout=20
+            "https://example.com/feed.xml",
+            timeout=20,
+            allow_redirects=False,
+            stream=True,
         )
         mock_disable_warnings.assert_not_called()
 
@@ -459,6 +466,600 @@ class OutreachScraperArgvTests(unittest.TestCase):
         cmd = mock_run.call_args.args[0]
         self.assertEqual(cmd[1:], ["-input", "niche.txt", "-results", tricky_output])
         self.assertEqual(mock_run.call_args.kwargs["timeout"], 120.0)
+
+
+def _png_bytes(width: int = 600, height: int = 400) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color=(25, 90, 160)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _public_addrinfo(*_args, **_kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+
+def _private_addrinfo(ip_str: str):
+    family = socket.AF_INET6 if ":" in ip_str else socket.AF_INET
+    def _resolver(*_args, **_kwargs):
+        return [(family, socket.SOCK_STREAM, 6, "", (ip_str, 443))]
+    return _resolver
+
+
+class HermesImageBoundarySecurityTests(unittest.TestCase):
+    def _save_png(self, path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (1080, 1920), color=(15, 35, 65)).save(path, format="PNG")
+        return path
+
+    def test_generate_hermes_cli_image_rejects_outside_paths_traversal_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            root_dir = base / "repo"
+            mp_dir = root_dir / ".mp"
+            mp_dir.mkdir(parents=True)
+            allowed_tmp = base / "allowed_tmp"
+            allowed_tmp.mkdir()
+            outside_file = self._save_png(base / "outside" / "secret.png")
+
+            evil_outputs = [
+                str(outside_file),
+                ".mp/../../outside/secret.png",
+                "../outside/secret.png",
+            ]
+            for output_line in evil_outputs:
+                with self.subTest(output_line=output_line):
+                    images: list[str] = []
+                    completed = subprocess.CompletedProcess(
+                        args=[], returncode=0, stdout=f"{output_line}\n", stderr=""
+                    )
+                    with patch.object(youtube_visuals, "ROOT_DIR", str(root_dir)), patch(
+                        "classes.youtube_visuals.tempfile.gettempdir",
+                        return_value=str(allowed_tmp),
+                    ), patch.dict(
+                        os.environ,
+                        {"HERMES_ENABLE_CLI_IMAGE_GENERATION": "1"},
+                        clear=False,
+                    ), patch(
+                        "classes.youtube_visuals.subprocess.run",
+                        return_value=completed,
+                    ), patch("classes.youtube_visuals.warning") as mock_warn:
+                        result = youtube_visuals.generate_hermes_cli_image("프롬프트", images)
+
+                    self.assertIsNone(result)
+                    self.assertEqual(images, [])
+                    mock_warn.assert_called()
+
+            # Symlink inside allowed dir must be rejected (both mocked and OS symlink if supported)
+            in_mp = self._save_png(mp_dir / "link_in_mp.png")
+            sub_in_mp = self._save_png(mp_dir / "subdir" / "nested.png")
+            orig_is_symlink = Path.is_symlink
+
+            def fake_is_symlink(self_path: Path) -> bool:
+                if self_path.name in {"link_in_mp.png", "subdir"}:
+                    return True
+                return orig_is_symlink(self_path)
+
+            for symlink_candidate in (str(in_mp), str(sub_in_mp)):
+                with self.subTest(symlink_candidate=symlink_candidate):
+                    images = []
+                    completed = subprocess.CompletedProcess(
+                        args=[], returncode=0, stdout=f"{symlink_candidate}\n", stderr=""
+                    )
+                    with patch.object(youtube_visuals, "ROOT_DIR", str(root_dir)), patch(
+                        "classes.youtube_visuals.tempfile.gettempdir",
+                        return_value=str(allowed_tmp),
+                    ), patch.dict(
+                        os.environ,
+                        {"HERMES_ENABLE_CLI_IMAGE_GENERATION": "1"},
+                        clear=False,
+                    ), patch(
+                        "classes.youtube_visuals.subprocess.run",
+                        return_value=completed,
+                    ), patch.object(
+                        Path, "is_symlink", autospec=True, side_effect=fake_is_symlink
+                    ), patch("classes.youtube_visuals.warning"):
+                        result = youtube_visuals.generate_hermes_cli_image("프롬프트", images)
+                    self.assertIsNone(result)
+                    self.assertEqual(images, [])
+
+            # Attempt a real OS symlink if permitted by platform/privileges
+            real_symlink = mp_dir / "real_symlink.png"
+            try:
+                os.symlink(outside_file, real_symlink)
+            except (OSError, NotImplementedError):
+                real_symlink = None
+            if real_symlink is not None:
+                images = []
+                completed = subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=f"{real_symlink}\n", stderr=""
+                )
+                with patch.object(youtube_visuals, "ROOT_DIR", str(root_dir)), patch(
+                    "classes.youtube_visuals.tempfile.gettempdir",
+                    return_value=str(allowed_tmp),
+                ), patch.dict(
+                    os.environ,
+                    {"HERMES_ENABLE_CLI_IMAGE_GENERATION": "1"},
+                    clear=False,
+                ), patch(
+                    "classes.youtube_visuals.subprocess.run",
+                    return_value=completed,
+                ), patch("classes.youtube_visuals.warning"):
+                    result = youtube_visuals.generate_hermes_cli_image("프롬프트", images)
+                self.assertIsNone(result)
+                self.assertEqual(images, [])
+
+    def test_generate_hermes_cli_image_allows_configured_allowed_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            root_dir = base / "repo"
+            mp_img = self._save_png(root_dir / ".mp" / "from_mp.png")
+            queue_dir = base / "queue_dir"
+            queue_img = self._save_png(queue_dir / "from_queue.png")
+            allowed_tmp = base / "allowed_tmp"
+            tmp_img = self._save_png(allowed_tmp / "from_tmp.png")
+            extra_dir = base / "extra_allowed"
+            extra_img = self._save_png(extra_dir / "from_extra.png")
+
+            for label, target in (
+                ("mp", mp_img),
+                ("queue", queue_img),
+                ("tmp", tmp_img),
+                ("extra", extra_img),
+            ):
+                with self.subTest(label=label):
+                    images: list[str] = []
+                    completed = subprocess.CompletedProcess(
+                        args=[], returncode=0, stdout=f"{target}\n", stderr=""
+                    )
+                    with patch.object(youtube_visuals, "ROOT_DIR", str(root_dir)), patch(
+                        "classes.youtube_visuals.tempfile.gettempdir",
+                        return_value=str(allowed_tmp),
+                    ), patch.dict(
+                        os.environ,
+                        {
+                            "HERMES_ENABLE_CLI_IMAGE_GENERATION": "1",
+                            "HERMES_IMAGE_QUEUE_DIR": str(queue_dir),
+                            "HERMES_ALLOWED_IMAGE_DIRS": str(extra_dir),
+                        },
+                        clear=False,
+                    ), patch(
+                        "classes.youtube_visuals.subprocess.run",
+                        return_value=completed,
+                    ):
+                        result = youtube_visuals.generate_hermes_cli_image("프롬프트", images)
+                    self.assertIsNotNone(result)
+                    self.assertEqual(len(images), 1)
+                    self.assertTrue(Path(result).is_relative_to((root_dir / ".mp").resolve()))
+
+    def test_consume_hermes_queued_image_rejects_symlinks_and_escaping_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            root_dir = base / "repo"
+            queue_dir = base / "queue"
+            queue_dir.mkdir(parents=True)
+            outside_target = self._save_png(base / "outside_secret.png")
+            symlink_candidate = self._save_png(queue_dir / "01_symlink.png")
+            escaping_candidate = self._save_png(queue_dir / "02_escape.png")
+            valid_candidate = self._save_png(queue_dir / "03_valid.png")
+
+            orig_is_symlink = Path.is_symlink
+            orig_resolve = Path.resolve
+
+            def fake_is_symlink(self_path: Path) -> bool:
+                if self_path.name == "01_symlink.png":
+                    return True
+                return orig_is_symlink(self_path)
+
+            def fake_resolve(self_path: Path, strict: bool = False) -> Path:
+                if self_path.name == "02_escape.png":
+                    return outside_target
+                return orig_resolve(self_path, strict=strict)
+
+            images: list[str] = []
+            with patch.object(youtube_visuals, "ROOT_DIR", str(root_dir)), patch.dict(
+                os.environ,
+                {"HERMES_IMAGE_QUEUE_DIR": str(queue_dir)},
+                clear=False,
+            ), patch.object(
+                Path, "is_symlink", autospec=True, side_effect=fake_is_symlink
+            ), patch.object(
+                Path, "resolve", autospec=True, side_effect=fake_resolve
+            ), patch("classes.youtube_visuals.warning") as mock_warn:
+                selected = youtube_visuals.consume_hermes_queued_image(images)
+
+            self.assertIsNotNone(selected)
+            self.assertEqual(len(images), 1)
+            self.assertTrue(symlink_candidate.exists(), "Symlink entry must not be moved or unlinked")
+            self.assertTrue(escaping_candidate.exists(), "Escaping entry must not be moved or unlinked")
+            self.assertTrue(outside_target.exists())
+            self.assertFalse(valid_candidate.exists())
+            self.assertGreaterEqual(mock_warn.call_count, 2)
+
+
+class ZipBombSecurityTests(unittest.TestCase):
+    def test_safe_extract_zip_rejects_excessive_entry_count(self) -> None:
+        raw_zip = _build_zip_bytes([(f"track_{i}.mp3", b"a", None) for i in range(6)])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = Path(tmpdir) / "songs"
+            dest_dir.mkdir()
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                with self.assertRaises(ValueError):
+                    utils.safe_extract_zip(zf, dest_dir, max_entries=5)
+            self.assertEqual(list(dest_dir.rglob("*")), [])
+
+    def test_safe_extract_zip_rejects_member_and_total_zip_bombs_and_cleans_partial_files(self) -> None:
+        # 1. Single member exceeding max_member_bytes via header pre-check
+        raw_zip = _build_zip_bytes([("first.mp3", b"ok", None), ("huge.mp3", b"X" * 2048, None)])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = Path(tmpdir) / "songs"
+            dest_dir.mkdir()
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                with self.assertRaises(ValueError):
+                    utils.safe_extract_zip(zf, dest_dir, max_member_bytes=1024)
+            self.assertEqual(list(dest_dir.rglob("*")), [])
+
+        # 2. Cumulative size across members exceeding max_total_bytes cleans up extracted files
+        multi_zip = _build_zip_bytes([("a.mp3", b"A" * 600, None), ("b.mp3", b"B" * 600, None)])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = Path(tmpdir) / "songs"
+            dest_dir.mkdir()
+            with zipfile.ZipFile(io.BytesIO(multi_zip), "r") as zf:
+                with self.assertRaises(ValueError):
+                    utils.safe_extract_zip(
+                        zf,
+                        dest_dir,
+                        max_member_bytes=1024,
+                        max_total_bytes=1000,
+                    )
+            self.assertEqual(list(dest_dir.rglob("*")), [])
+
+        # 3. Spoofed ZipInfo.file_size overflowing during chunked stream closes & unlinks partial file
+        spoofed_info = zipfile.ZipInfo("spoofed.mp3")
+        spoofed_info.file_size = 10
+
+        class SpoofedZipFile:
+            def infolist(self):
+                return [spoofed_info]
+
+            def open(self, _info, _mode="r"):
+                return io.BytesIO(b"Z" * 2048)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_dir = Path(tmpdir) / "songs"
+            dest_dir.mkdir()
+            with self.assertRaises(ValueError):
+                utils.safe_extract_zip(
+                    SpoofedZipFile(),  # type: ignore[arg-type]
+                    dest_dir,
+                    max_member_bytes=512,
+                )
+            self.assertEqual(list(dest_dir.rglob("*")), [])
+
+
+class OutboundSsrfRedirectAndSizeTests(unittest.TestCase):
+    SSRF_URLS = [
+        "http://127.0.0.1/secret",
+        "http://[::1]/secret",
+        "http://10.0.0.1/internal",
+        "http://172.16.0.1/internal",
+        "http://192.168.1.1/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/secret",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://localhost/admin",
+        "http://localhost./admin",
+        "http://sub.localhost/admin",
+        "http://printer.local/status",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://user:pass@93.184.216.34/",
+        "http://2130706433/",
+        "https://93.184.216.34/\r\nX-Injected: 1",
+    ]
+
+    def test_validate_public_http_url_blocks_ssrf_targets_and_allows_public_ips(self) -> None:
+        for bad_url in self.SSRF_URLS:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    utils.validate_public_http_url(bad_url)
+
+        with patch("utils.socket.getaddrinfo", side_effect=_private_addrinfo("10.20.30.40")):
+            with self.assertRaises(ValueError):
+                utils.validate_public_http_url("https://rebind.example.com/feed.xml")
+
+        with patch("utils.socket.getaddrinfo", side_effect=socket.gaierror("offline")):
+            with self.assertRaises(ValueError):
+                utils.validate_public_http_url("https://unresolvable.example.com/")
+
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo):
+            self.assertEqual(
+                utils.validate_public_http_url("https://example.com/feed.xml"),
+                "https://example.com/feed.xml",
+            )
+        self.assertEqual(
+            utils.validate_public_http_url("https://93.184.216.34/feed.xml"),
+            "https://93.184.216.34/feed.xml",
+        )
+
+    def test_download_image_blocks_ssrf_dns_redirects_and_oversized_responses(self) -> None:
+        with patch("requests.get") as mock_get:
+            for bad_url in self.SSRF_URLS:
+                with self.subTest(bad_url=bad_url):
+                    with self.assertRaises(ValueError):
+                        youtube_visuals.download_image(bad_url, [])
+            mock_get.assert_not_called()
+
+        with patch("utils.socket.getaddrinfo", side_effect=_private_addrinfo("192.168.1.10")), patch(
+            "requests.get"
+        ) as mock_get:
+            with self.assertRaises(ValueError):
+                youtube_visuals.download_image("https://evil.example/img.png", [])
+            mock_get.assert_not_called()
+
+        redirect_resp = Mock(
+            status_code=302,
+            headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+        )
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo), patch(
+            "requests.get", return_value=redirect_resp
+        ) as mock_get:
+            with self.assertRaises(ValueError):
+                youtube_visuals.download_image("https://example.com/img.png", [])
+            self.assertEqual(mock_get.call_count, 1)
+
+        oversized_header_resp = Mock(
+            status_code=200,
+            headers={"Content-Length": str(utils.DEFAULT_MAX_HTTP_BYTES + 1)},
+        )
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo), patch(
+            "requests.get", return_value=oversized_header_resp
+        ):
+            with self.assertRaises(ValueError):
+                youtube_visuals.download_image("https://example.com/huge.png", [])
+
+        # Real requests.Response streaming enforcement without Content-Length header
+        real_oversized_resp = requests.Response()
+        real_oversized_resp.status_code = 200
+        real_oversized_resp.raw = io.BytesIO(b"A" * (1024 * 64 + 1))
+        real_oversized_resp._content = False
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo), patch(
+            "requests.get", return_value=real_oversized_resp
+        ), patch.object(youtube_visuals, "DEFAULT_MAX_HTTP_BYTES", 1024):
+            with self.assertRaises(ValueError):
+                youtube_visuals.download_image("https://example.com/stream.png", [])
+
+        # Safe redirect + bounded real requests.Response succeeds and populates .content
+        redir_ok = Mock(status_code=302, headers={"Location": "/cdn/lead.png"})
+        real_ok_resp = requests.Response()
+        real_ok_resp.status_code = 200
+        real_ok_resp.raw = io.BytesIO(_png_bytes(600, 400))
+        real_ok_resp._content = False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            images: list[str] = []
+            with patch.object(youtube_visuals, "ROOT_DIR", tmpdir), patch(
+                "utils.socket.getaddrinfo", side_effect=_public_addrinfo
+            ), patch("requests.get", side_effect=[redir_ok, real_ok_resp]):
+                saved = youtube_visuals.download_image("https://example.com/start.png", images)
+            self.assertIsNotNone(saved)
+            self.assertTrue(Path(saved).exists())
+
+    def test_outreach_methods_block_ssrf_redirects_and_oversized_responses(self) -> None:
+        outreach = Outreach.__new__(Outreach)
+
+        # unzip_file blocks SSRF literals, private DNS, and 302 redirects
+        with patch("classes.Outreach.requests.get") as mock_get:
+            for bad_url in ("http://127.0.0.1/s.zip", "http://[::ffff:127.0.0.1]/s.zip"):
+                with self.assertRaises(ValueError):
+                    outreach.unzip_file(bad_url)
+            mock_get.assert_not_called()
+
+        redir_resp = Mock(status_code=302, headers={"Location": "http://10.0.0.1/s.zip"})
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo), patch(
+            "classes.Outreach.requests.get", return_value=redir_resp
+        ):
+            with self.assertRaises(ValueError):
+                outreach.unzip_file("https://example.com/s.zip")
+
+        # set_email_for_website blocks private DNS and oversized streamed body
+        with patch("utils.socket.getaddrinfo", side_effect=_private_addrinfo("fd00:ec2::254")), patch(
+            "classes.Outreach.requests.get"
+        ) as mock_get:
+            with self.assertRaises(ValueError):
+                outreach.set_email_for_website(1, "https://internal.example", "out.csv")
+            mock_get.assert_not_called()
+
+        oversized_resp = Mock(status_code=200, headers={})
+        oversized_resp.iter_content.return_value = [b"a" * (utils.DEFAULT_MAX_HTTP_BYTES + 1)]
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo), patch(
+            "classes.Outreach.requests.get", return_value=oversized_resp
+        ):
+            with self.assertRaises(ValueError):
+                outreach.set_email_for_website(1, "https://example.com", "out.csv")
+
+        # Outreach.start skips scraped SSRF URLs from CSV without issuing requests.get or sending email
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "results.csv"
+            csv_path.write_text(
+                "name,website,email\n"
+                "Metadata,http://169.254.169.254/latest/meta-data/,x@example.com\n"
+                "Loopback,http://[::ffff:127.0.0.1]/admin,y@example.com\n",
+                encoding="utf-8",
+            )
+            fake_smtp_instance = Mock()
+            prev_cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                with patch.object(outreach, "is_go_installed", return_value=True), patch.object(
+                    outreach, "unzip_file"
+                ), patch.object(outreach, "build_scraper"), patch.object(
+                    outreach, "run_scraper_with_args_for_30_seconds"
+                ), patch(
+                    "classes.Outreach.get_google_maps_scraper_zip_url",
+                    return_value="https://example.com/scraper.zip",
+                ), patch(
+                    "classes.Outreach.get_results_cache_path", return_value=str(csv_path)
+                ), patch(
+                    "classes.Outreach.get_outreach_message_subject", return_value="Hi"
+                ), patch(
+                    "classes.Outreach.get_outreach_message_body_file", return_value="body.txt"
+                ), patch(
+                    "classes.Outreach.get_scraper_timeout", return_value=60
+                ), patch("classes.Outreach.time.sleep"), patch(
+                    "classes.Outreach.yagmail.SMTP", return_value=fake_smtp_instance
+                ), patch(
+                    "classes.Outreach.requests.get"
+                ) as mock_get, patch("classes.Outreach.error") as mock_error:
+                    outreach.niche = "test"
+                    outreach.email_creds = {
+                        "username": "u",
+                        "password": "p",
+                        "smtp_server": "smtp.example.com",
+                        "smtp_port": 587,
+                    }
+                    outreach.start()
+            finally:
+                os.chdir(prev_cwd)
+
+            mock_get.assert_not_called()
+            fake_smtp_instance.send.assert_not_called()
+            self.assertEqual(mock_error.call_count, 2)
+
+    def test_fetch_songs_blocks_ssrf_redirects_and_oversized_responses(self) -> None:
+        for bad_url in (
+            "http://127.0.0.1/songs.zip",
+            "http://169.254.169.254/songs.zip",
+            "http://[::ffff:127.0.0.1]/songs.zip",
+        ):
+            with self.subTest(bad_url=bad_url), tempfile.TemporaryDirectory() as tmpdir:
+                with patch.object(utils, "ROOT_DIR", tmpdir), patch.object(
+                    utils, "get_zip_url", return_value=bad_url
+                ), patch.object(utils, "DEFAULT_SONG_ARCHIVE_URLS", []), patch.object(
+                    utils, "info"
+                ), patch.object(utils, "warning"), patch.object(
+                    utils, "error"
+                ) as mock_error, patch("requests.get") as mock_get:
+                    utils.fetch_songs()
+                mock_get.assert_not_called()
+                mock_error.assert_called_once()
+
+        redirect_resp = Mock(
+            status_code=302,
+            headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(utils, "ROOT_DIR", tmpdir), patch.object(
+                utils, "get_zip_url", return_value="https://example.com/songs.zip"
+            ), patch.object(utils, "DEFAULT_SONG_ARCHIVE_URLS", []), patch.object(
+                utils, "info"
+            ), patch.object(utils, "warning"), patch.object(
+                utils, "error"
+            ) as mock_error, patch(
+                "utils.socket.getaddrinfo", side_effect=_public_addrinfo
+            ), patch("requests.get", return_value=redirect_resp) as mock_get:
+                utils.fetch_songs()
+            self.assertEqual(mock_get.call_count, 1)
+            mock_error.assert_called_once()
+
+    def test_fetch_rss_blocks_ssrf_dns_redirects_and_oversized_responses(self) -> None:
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            for bad_url in self.SSRF_URLS:
+                with self.subTest(bad_url=bad_url):
+                    with self.assertRaises(ValueError):
+                        fetch_rss(
+                            bad_url,
+                            source_id="s",
+                            source_name="S",
+                            source_tier="tier",
+                        )
+            mock_urlopen.assert_not_called()
+
+        with patch("utils.socket.getaddrinfo", side_effect=_private_addrinfo("10.0.0.2")), patch(
+            "urllib.request.urlopen"
+        ) as mock_urlopen:
+            with self.assertRaises(ValueError):
+                fetch_rss(
+                    "https://rebind.example/rss.xml",
+                    source_id="s",
+                    source_name="S",
+                    source_tier="tier",
+                )
+            mock_urlopen.assert_not_called()
+
+        # Redirect via HTTPError 302 to metadata endpoint is blocked
+        http_302 = urllib.error.HTTPError(
+            "https://example.com/rss.xml",
+            302,
+            "Found",
+            {"Location": "http://169.254.169.254/latest/meta-data/"},  # type: ignore[arg-type]
+            io.BytesIO(b""),
+        )
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo), patch(
+            "urllib.request.urlopen", side_effect=http_302
+        ):
+            with self.assertRaises(ValueError):
+                fetch_rss(
+                    "https://example.com/rss.xml",
+                    source_id="s",
+                    source_name="S",
+                    source_tier="tier",
+                )
+
+        # Oversized RSS payload exceeding max_bytes raises ValueError
+        oversized_stream = io.BytesIO(b"<rss>" + b"A" * 2048 + b"</rss>")
+        mock_cm = Mock()
+        mock_cm.__enter__ = Mock(return_value=oversized_stream)
+        mock_cm.__exit__ = Mock(return_value=False)
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo), patch(
+            "urllib.request.urlopen", return_value=mock_cm
+        ):
+            with self.assertRaises(ValueError):
+                fetch_rss(
+                    "https://example.com/rss.xml",
+                    source_id="s",
+                    source_name="S",
+                    source_tier="tier",
+                    max_bytes=512,
+                )
+
+    def test_news_pipeline_get_blocks_ssrf_dns_redirects_and_oversized_responses(self) -> None:
+        pipeline = NewsPipelineSecurityTests._build_pipeline(NewsPipelineSecurityTests())
+
+        for bad_url in self.SSRF_URLS:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    pipeline._get(bad_url)
+        pipeline.session.get.assert_not_called()
+
+        with patch("utils.socket.getaddrinfo", side_effect=_private_addrinfo("127.0.0.1")):
+            with self.assertRaises(ValueError):
+                pipeline._get("https://evil.example/feed.xml")
+        pipeline.session.get.assert_not_called()
+
+        # 302 redirect to metadata endpoint must be rejected
+        pipeline.session.get.return_value = Mock(
+            status_code=302,
+            headers={"Location": "http://[fd00:ec2::254]/latest/meta-data/"},
+        )
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo):
+            with self.assertRaises(ValueError):
+                pipeline._get("https://example.com/feed.xml")
+
+        # Redirect loop (>5 hops) must fail closed
+        pipeline.session.get.return_value = Mock(
+            status_code=302,
+            headers={"Location": "https://example.com/loop"},
+        )
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo):
+            with self.assertRaises(ValueError):
+                pipeline._get("https://example.com/start")
+        self.assertEqual(pipeline.session.get.call_count, utils.DEFAULT_MAX_REDIRECTS + 2)
+
+        # Oversized body must raise ValueError
+        oversized_resp = Mock(status_code=200, headers={}, content=b"X" * 4096)
+        pipeline.session.get.return_value = oversized_resp
+        with patch("utils.socket.getaddrinfo", side_effect=_public_addrinfo):
+            with self.assertRaises(ValueError):
+                pipeline._get("https://example.com/huge.xml", max_bytes=1024)
 
 
 if __name__ == "__main__":

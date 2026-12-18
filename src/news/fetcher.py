@@ -3,11 +3,12 @@ from __future__ import annotations
 import html
 import re
 import time
-import urllib.request
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+
+from utils import DEFAULT_MAX_HTTP_BYTES, safe_urlopen_read
 
 
 _CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", flags=re.DOTALL)
@@ -103,14 +104,26 @@ def parse_rss(xml_text: str, source_id: str, source_name: str, source_tier: str,
     return articles
 
 
-def fetch_rss(url: str, source_id: str, source_name: str, source_tier: str, timeout: int = 20) -> list[dict]:
-    if not isinstance(url, str):
-        raise ValueError(f"Unsupported RSS URL (expected http or https with host): {url!r}")
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"Unsupported RSS URL (expected http or https with host): {url!r}")
-    request = urllib.request.Request(url, headers={"User-Agent": "PersonalTechNewsBot/0.1 (+local personal use)"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        xml_text = response.read().decode("utf-8", errors="replace")
+def fetch_rss(
+    url: str,
+    source_id: str,
+    source_name: str,
+    source_tier: str,
+    timeout: int = 20,
+    max_bytes: int = DEFAULT_MAX_HTTP_BYTES,
+) -> list[dict]:
+    raw_bytes, final_url = safe_urlopen_read(
+        url,
+        headers={"User-Agent": "PersonalTechNewsBot/0.1 (+local personal use)"},
+        timeout=timeout,
+        max_bytes=max_bytes,
+    )
+    xml_text = raw_bytes.decode("utf-8", errors="replace")
     time.sleep(1)
-    return parse_rss(xml_text, source_id=source_id, source_name=source_name, source_tier=source_tier, base_url=url)
+    return parse_rss(
+        xml_text,
+        source_id=source_id,
+        source_name=source_name,
+        source_tier=source_tier,
+        base_url=final_url,
+    )

@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import textwrap
 from pathlib import Path
 from uuid import uuid4
@@ -16,6 +17,9 @@ from config import get_fonts_dir
 from config import get_verbose
 from status import info
 from status import warning
+from utils import DEFAULT_MAX_HTTP_BYTES, safe_http_get
+
+_HERMES_ALLOWED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
 
 PROMPT_SAFETY_SUFFIX = (
@@ -275,7 +279,12 @@ def download_image(image_url: str, images: list[str]) -> str | None:
 
     import requests
 
-    response = requests.get(image_url, timeout=30)
+    response = safe_http_get(
+        image_url,
+        timeout=30,
+        max_bytes=DEFAULT_MAX_HTTP_BYTES,
+        requester=requests.get,
+    )
     response.raise_for_status()
 
     image = Image.open(io.BytesIO(response.content)).convert("RGB")
@@ -320,6 +329,72 @@ def _persist_local_image(source: Path, images: list[str], provider_label: str) -
     return str(dest)
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _hermes_allowed_image_roots() -> list[Path]:
+    """Return canonical directory roots permitted for Hermes-generated local images."""
+    raw_roots: list[Path] = [
+        Path(ROOT_DIR) / ".mp",
+        Path(tempfile.gettempdir()),
+    ]
+    queue_dir_env = os.environ.get("HERMES_IMAGE_QUEUE_DIR", "").strip()
+    if queue_dir_env:
+        raw_roots.append(Path(queue_dir_env))
+    extra_dirs = os.environ.get("HERMES_ALLOWED_IMAGE_DIRS", "")
+    for entry in extra_dirs.split(os.pathsep):
+        cleaned = entry.strip()
+        if cleaned:
+            raw_roots.append(Path(cleaned))
+
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for root in raw_roots:
+        try:
+            resolved = root.resolve(strict=False)
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return roots
+
+
+def _validate_hermes_cli_image_path(path: Path, allowed_roots: list[Path]) -> Path | None:
+    """Validate that a candidate local image is not a symlink and stays within allowed_roots."""
+    if _is_link_or_junction(path):
+        warning(f'Refusing symlink/junction Hermes CLI image path: "{path}"')
+        return None
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError as exc:
+        warning(f'Could not resolve Hermes CLI image path "{path}": {exc}')
+        return None
+
+    matching_roots = [
+        root for root in allowed_roots if resolved != root and resolved.is_relative_to(root)
+    ]
+    if not matching_roots:
+        warning(f'Refusing Hermes CLI image path outside allowed directories: "{path}"')
+        return None
+
+    for current in (path, *path.parents):
+        try:
+            current_resolved = current.resolve(strict=False)
+        except OSError:
+            return None
+        if current_resolved in matching_roots:
+            break
+        if _is_link_or_junction(current):
+            warning(f'Refusing Hermes CLI image path traversing symlink/junction "{current}": "{path}"')
+            return None
+
+    if not resolved.is_file() or _is_link_or_junction(resolved):
+        return None
+    return resolved
+
+
 def consume_hermes_queued_image(images: list[str]) -> str | None:
     """Move the next valid Hermes-generated queued image into .mp for MoviePy consumption."""
     queue_dir = Path(os.environ.get(
@@ -328,28 +403,46 @@ def consume_hermes_queued_image(images: list[str]) -> str | None:
     ))
     if not queue_dir.exists():
         return None
+    if _is_link_or_junction(queue_dir) or not queue_dir.is_dir():
+        warning(f'Refusing unsafe Hermes queue directory: "{queue_dir}"')
+        return None
 
+    queue_root = queue_dir.resolve()
     candidates = sorted(
         path for path in queue_dir.iterdir()
-        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        if path.suffix.lower() in _HERMES_ALLOWED_IMAGE_EXTENSIONS
     )
     for source in candidates:
+        if _is_link_or_junction(source):
+            warning(f'Skipping symlink/junction in Hermes image queue: "{source}"')
+            continue
         try:
-            image_path = _persist_local_image(source, images, "queued Hermes")
+            resolved_source = source.resolve(strict=True)
+        except OSError as exc:
+            warning(f'Skipping unresolvable queued Hermes image "{source}": {exc}')
+            continue
+        if resolved_source == queue_root or not resolved_source.is_relative_to(queue_root):
+            warning(f'Skipping queued Hermes image escaping queue directory: "{source}"')
+            continue
+        if not resolved_source.is_file() or _is_link_or_junction(resolved_source):
+            continue
+
+        try:
+            image_path = _persist_local_image(resolved_source, images, "queued Hermes")
         except Exception as exc:  # noqa: BLE001 - quarantine corrupt queued image and continue
-            warning(f'Skipping unreadable queued Hermes image "{source}": {type(exc).__name__}: {exc}')
+            warning(f'Skipping unreadable queued Hermes image "{resolved_source}": {type(exc).__name__}: {exc}')
             try:
-                shutil.move(str(source), str(source.with_suffix(source.suffix + ".corrupt")))
+                shutil.move(str(resolved_source), str(resolved_source.with_suffix(resolved_source.suffix + ".corrupt")))
             except OSError:
                 try:
-                    source.unlink()
+                    resolved_source.unlink()
                 except OSError:
                     pass
             continue
         try:
-            source.unlink()
+            resolved_source.unlink()
         except OSError:
-            shutil.move(str(source), str(source.with_suffix(source.suffix + ".used")))
+            shutil.move(str(resolved_source), str(resolved_source.with_suffix(resolved_source.suffix + ".used")))
         return image_path
     return None
 
@@ -416,21 +509,29 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
         warning(f"Hermes CLI image generation failed with exit={result.returncode}: {output[-1000:]}")
         return None
 
+    allowed_roots = _hermes_allowed_image_roots()
     for line in reversed(output.splitlines()):
         candidate = line.strip().strip('"').strip("'")
-        if not candidate or candidate.startswith("http://") or candidate.startswith("https://"):
+        if (
+            not candidate
+            or "\x00" in candidate
+            or candidate.startswith("http://")
+            or candidate.startswith("https://")
+        ):
             continue
         path = Path(candidate)
         if not path.is_absolute():
-            root_candidate = Path(ROOT_DIR) / path
-            if root_candidate.is_file():
-                path = root_candidate
-        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-            try:
-                return _persist_local_image(path, images, "Hermes CLI generated")
-            except Exception as exc:  # noqa: BLE001 - continue scanning output lines or fall back
-                warning(f'Hermes CLI image "{path}" could not be read: {type(exc).__name__}: {exc}')
-                continue
+            path = Path(ROOT_DIR) / path
+        if path.suffix.lower() not in _HERMES_ALLOWED_IMAGE_EXTENSIONS:
+            continue
+        safe_path = _validate_hermes_cli_image_path(path, allowed_roots)
+        if safe_path is None:
+            continue
+        try:
+            return _persist_local_image(safe_path, images, "Hermes CLI generated")
+        except Exception as exc:  # noqa: BLE001 - continue scanning output lines or fall back
+            warning(f'Hermes CLI image "{safe_path}" could not be read: {type(exc).__name__}: {exc}')
+            continue
 
     warning(f"Hermes CLI image generation did not return a local image path: {output[-1000:]}")
     return None

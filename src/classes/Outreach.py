@@ -15,7 +15,13 @@ from pathlib import Path
 from cache import *
 from status import *
 from config import *
-from utils import safe_extract_zip, validate_http_url
+from utils import (
+    DEFAULT_MAX_ARCHIVE_BYTES,
+    DEFAULT_MAX_HTTP_BYTES,
+    safe_extract_zip,
+    safe_http_get,
+    validate_http_url,
+)
 
 # Default timeout (seconds) for outbound HTTP calls so a slow or unresponsive
 # host cannot hang the outreach run indefinitely.
@@ -80,8 +86,12 @@ class Outreach:
             info("=> Scraper already unzipped. Skipping unzip.")
             return
 
-        validate_http_url(zip_link)
-        r = requests.get(zip_link, timeout=HTTP_TIMEOUT)
+        r = safe_http_get(
+            zip_link,
+            timeout=HTTP_TIMEOUT,
+            max_bytes=DEFAULT_MAX_ARCHIVE_BYTES,
+            requester=requests.get,
+        )
         r.raise_for_status()
         with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
             safe_extract_zip(zf, Path.cwd())
@@ -187,7 +197,12 @@ class Outreach:
         # Extract and set an email for a website
         email = ""
 
-        r = requests.get(website, timeout=HTTP_TIMEOUT)
+        r = safe_http_get(
+            website,
+            timeout=HTTP_TIMEOUT,
+            max_bytes=DEFAULT_MAX_HTTP_BYTES,
+            requester=requests.get,
+        )
         if r.status_code == 200:
             # Define a regular expression pattern to match email addresses
             email_pattern = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,7}\b"
@@ -270,11 +285,24 @@ class Outreach:
         for index, item in enumerate(items, start=1):
             try:
                 # Check if the item"s website is valid
-                website = item.split(",")
-                website = [w for w in website if w.startswith("http")]
-                website = website[0] if len(website) > 0 else ""
+                website = ""
+                for candidate in item.split(","):
+                    cleaned = candidate.strip()
+                    if not cleaned.startswith(("http://", "https://")):
+                        continue
+                    try:
+                        validate_http_url(cleaned)
+                        website = cleaned
+                        break
+                    except ValueError:
+                        continue
                 if website != "":
-                    test_r = requests.get(website, timeout=HTTP_TIMEOUT)
+                    test_r = safe_http_get(
+                        website,
+                        timeout=HTTP_TIMEOUT,
+                        max_bytes=DEFAULT_MAX_HTTP_BYTES,
+                        requester=requests.get,
+                    )
                     if test_r.status_code == 200:
                         extracted_email = self.set_email_for_website(
                             index, website, output_path
