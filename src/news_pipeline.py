@@ -22,6 +22,8 @@ from config import get_ollama_model
 from llm_provider import generate_text
 from status import info
 from status import warning
+from utils import DEFAULT_MAX_HTTP_BYTES
+from utils import safe_http_get
 
 
 @dataclass
@@ -268,13 +270,18 @@ class NewsPipeline:
         save_latest_news_candidates([asdict(article) for article in selected_articles])
         return selected_articles
 
-    def _get(self, url: str, timeout: int = 20) -> requests.Response:
-        if not isinstance(url, str):
-            raise ValueError(f"Unsupported URL (expected http or https with host): {url!r}")
-        parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"Unsupported URL (expected http or https with host): {url!r}")
-        return self.session.get(url, timeout=timeout)
+    def _get(
+        self,
+        url: str,
+        timeout: int = 20,
+        max_bytes: int = DEFAULT_MAX_HTTP_BYTES,
+    ) -> requests.Response:
+        return safe_http_get(
+            url,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            session=self.session,
+        )
 
     @staticmethod
     def _escape_unsupported_xml_entities(xml_text: str) -> str:
