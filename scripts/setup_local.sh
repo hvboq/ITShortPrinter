@@ -95,7 +95,10 @@ fi
 
 if [[ -f ".env.example" && ! -f ".env" ]]; then
   cp .env.example .env
+  chmod 600 .env
   echo "[setup] Created .env from .env.example"
+elif [[ -f ".env" ]]; then
+  chmod 600 .env
 fi
 
 ensure_compatible_venv
@@ -129,8 +132,6 @@ if [[ -d "$HOME/Library/Application Support/Firefox/Profiles" ]]; then
   fi
 fi
 
-OLLAMA_MODELS_JSON="$(curl -sS http://127.0.0.1:11434/api/tags || true)"
-
 MAGICK_PATH="$MAGICK_PATH" FIREFOX_PROFILE="$FIREFOX_PROFILE" "$PYTHON_BIN" - <<'PY'
 import json
 import os
@@ -162,12 +163,20 @@ firefox_profile = os.environ.get("FIREFOX_PROFILE", "")
 if firefox_profile and not cfg.get("firefox_profile"):
     cfg["firefox_profile"] = firefox_profile
 
-# Pick a reasonable installed Ollama model.
-ollama_model = cfg.get("ollama_model", "llama3.2:3b")
+# Pick a reasonable installed Ollama model only when missing or unavailable.
+ollama_model = str(cfg.get("ollama_model", "") or "").strip()
 installed = []
 try:
     out = subprocess.check_output(
-        ["curl", "-sS", "http://127.0.0.1:11434/api/tags"],
+        [
+            "curl",
+            "-sS",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "5",
+            "http://127.0.0.1:11434/api/tags",
+        ],
         text=True,
     )
     payload = json.loads(out)
@@ -193,7 +202,10 @@ if installed:
     if selected is None:
         selected = installed[0]
 
-    if ollama_model not in installed or ollama_model != selected:
+    if not ollama_model or (
+        not ollama_model.lower().startswith("gemini")
+        and ollama_model not in installed
+    ):
         cfg["ollama_model"] = selected
 
 with open(cfg_path, "w", encoding="utf-8") as f:

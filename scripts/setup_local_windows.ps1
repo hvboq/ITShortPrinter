@@ -126,12 +126,21 @@ else {
     $pythonSpec = Resolve-Python312
     Write-Step "Creating virtual environment at $VenvDir"
     Invoke-Python $pythonSpec @("-m", "venv", $VenvDir)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to create virtual environment at $VenvDir (exit code $LASTEXITCODE)."
+    }
 }
 
 Write-Step "Using venv Python: $VenvPython"
 & $VenvPython -m ensurepip --upgrade | Out-Null
 & $VenvPython -m pip install --upgrade pip setuptools wheel
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to upgrade pip/setuptools/wheel (exit code $LASTEXITCODE)."
+}
 & $VenvPython -m pip install -r requirements.txt
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install requirements.txt (exit code $LASTEXITCODE)."
+}
 
 $magickPath = ""
 $magickCommand = Get-Command magick -ErrorAction SilentlyContinue
@@ -152,18 +161,18 @@ if (Test-Path $profileRoot) {
 }
 
 $ConfigPath = Join-Path $RootDir "config.json"
-$config = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+$config = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
 
 if ($magickPath) {
-    $config.imagemagick_path = $magickPath
+    $config | Add-Member -NotePropertyName "imagemagick_path" -NotePropertyValue $magickPath -Force
 }
 
 if ($firefoxProfile -and -not $config.firefox_profile) {
-    $config.firefox_profile = $firefoxProfile
+    $config | Add-Member -NotePropertyName "firefox_profile" -NotePropertyValue $firefoxProfile -Force
 }
 
 if (-not $config.ollama_base_url -or $config.ollama_base_url -eq "http://host.docker.internal:11434") {
-    $config.ollama_base_url = "http://127.0.0.1:11434"
+    $config | Add-Member -NotePropertyName "ollama_base_url" -NotePropertyValue "http://127.0.0.1:11434" -Force
 }
 
 if (-not $config.tts_provider) {

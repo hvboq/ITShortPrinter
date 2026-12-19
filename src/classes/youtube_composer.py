@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Callable, Sequence
+from uuid import uuid4
 
 from PIL import Image
 
@@ -278,7 +279,15 @@ def prepare_background_music(
     """Loop or trim background music so it covers the narration cleanly."""
     from moviepy.editor import afx
 
-    target_duration = max(0.1, float(duration or 0.1))
+    if duration is None:
+        raise ValueError("Background music target duration must be positive.")
+    try:
+        target_duration = float(duration)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Background music target duration must be a positive number.") from exc
+    if not math.isfinite(target_duration) or target_duration <= 0:
+        raise ValueError("Background music target duration must be positive.")
+
     safe_fade = max(0.0, min(float(fade_seconds or 0.0), target_duration / 3))
     background_clip = background_clip.set_fps(audio_fps)
     if getattr(background_clip, "duration", 0) and background_clip.duration < target_duration:
@@ -294,13 +303,78 @@ def prepare_background_music(
     return background_clip
 
 
-def _audio_peak_level(audio_clip, samples_per_second: int = 80, max_samples: int = 1200) -> float:
-    """Estimate the absolute peak level without decoding the whole audio track."""
+def _audio_peak_level(
+    audio_clip,
+    samples_per_second: int = 80,
+    max_samples: int = 1200,
+    chunk_size: int = 44100,
+) -> float:
+    """Compute the absolute peak level using chunked audio iteration when available."""
     import numpy as np
 
     duration = float(getattr(audio_clip, "duration", 0) or 0)
     if duration <= 0:
         return 0.0
+
+    def _array_peak(arr) -> float:
+        frames = np.asarray(arr, dtype=float)
+        if frames.size == 0:
+            return 0.0
+        finite_frames = frames[np.isfinite(frames)]
+        if finite_frames.size == 0:
+            return 0.0
+        return float(np.max(np.abs(finite_frames)))
+
+    clip_fps = getattr(audio_clip, "fps", None)
+    try:
+        fps_value = int(clip_fps) if clip_fps and float(clip_fps) > 0 else DEFAULT_AUDIO_FPS
+    except (TypeError, ValueError):
+        fps_value = DEFAULT_AUDIO_FPS
+
+    safe_chunk_size = max(1024, int(chunk_size))
+
+    iter_chunks = getattr(audio_clip, "iter_chunks", None)
+    if callable(iter_chunks):
+        try:
+            peak = 0.0
+            saw_chunk = False
+            for chunk in iter_chunks(
+                chunksize=safe_chunk_size,
+                fps=fps_value,
+                quantize=False,
+                logger=None,
+            ):
+                saw_chunk = True
+                chunk_peak = _array_peak(chunk)
+                if chunk_peak > peak:
+                    peak = chunk_peak
+            if saw_chunk:
+                return peak
+        except Exception:
+            pass
+
+    to_soundarray = getattr(audio_clip, "to_soundarray", None)
+    if callable(to_soundarray):
+        try:
+            peak = 0.0
+            saw_chunk = False
+            window_seconds = max(0.5, float(safe_chunk_size) / max(1, fps_value))
+            start = 0.0
+            while start < duration:
+                end = min(duration, start + window_seconds)
+                step_count = max(1, int(round((end - start) * fps_value)))
+                end_t = max(start, end - (1.0 / max(1, fps_value)))
+                tt = np.linspace(start, end_t, step_count)
+                chunk = to_soundarray(tt=tt, fps=fps_value, quantize=False)
+                saw_chunk = True
+                chunk_peak = _array_peak(chunk)
+                if chunk_peak > peak:
+                    peak = chunk_peak
+                start = end
+            if saw_chunk:
+                return peak
+        except Exception:
+            pass
 
     sample_count = min(max(16, int(duration * samples_per_second)), max_samples)
     end_time = max(0.0, duration - 0.001)
@@ -315,12 +389,7 @@ def _audio_peak_level(audio_clip, samples_per_second: int = 80, max_samples: int
             )
         except Exception:
             return 0.0
-    if frames.size == 0:
-        return 0.0
-    finite_frames = frames[np.isfinite(frames)]
-    if finite_frames.size == 0:
-        return 0.0
-    return float(np.max(np.abs(finite_frames)))
+    return _array_peak(frames)
 
 
 def prepare_narration_audio(
@@ -389,10 +458,8 @@ def compose_short_video(
 
     output_path_str = os.fspath(output_path)
     output_dir = os.path.dirname(output_path_str)
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
 
-    tts_clip = AudioFileClip(os.fspath(tts_path))
+    tts_clip = None
     image_clips = []
     raw_background_clip = None
     background_clip = None
@@ -402,9 +469,12 @@ def compose_short_video(
     base_clip = None
     final_clip = None
     rendered_clip = None
-    temp_audiofile = os.path.splitext(output_path_str)[0] + "-temp-audio.m4a"
+    temp_audiofile = f"{os.path.splitext(output_path_str)[0]}-{uuid4().hex[:8]}-temp-audio.m4a"
 
     try:
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+        tts_clip = AudioFileClip(os.fspath(tts_path))
         image_clips = create_image_sequence(
             image_paths,
             tts_clip.duration,

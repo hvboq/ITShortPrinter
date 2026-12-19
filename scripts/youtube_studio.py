@@ -6,6 +6,7 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import urlparse
 
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
@@ -100,15 +101,35 @@ def verify_expected_studio_channel(
     expected_channel_id: str = EXPECTED_YOUTUBE_CHANNEL_ID,
     expected_channel_name: str = EXPECTED_YOUTUBE_CHANNEL_NAME,
 ) -> None:
-    text = body_text(driver)
     expected_channel_id = (expected_channel_id or "").strip()
     expected_channel_name = (expected_channel_name or "").strip()
+    if not expected_channel_id and not expected_channel_name:
+        raise RuntimeError(
+            "Expected YouTube Studio channel ID or name is required; refusing unverified Studio action"
+        )
+
+    text = body_text(driver)
+    parsed_url = urlparse(str(getattr(driver, "current_url", "") or ""))
+    is_studio_host = (
+        parsed_url.scheme.lower() == "https"
+        and (parsed_url.hostname or "").lower() == "studio.youtube.com"
+    )
+    path_segments = [segment for segment in (parsed_url.path or "").split("/") if segment]
+    exact_channel_segment = (
+        len(path_segments) >= 2
+        and path_segments[0] == "channel"
+        and path_segments[1] == expected_channel_id
+    )
     active_channel_name = bool(expected_channel_name) and expected_channel_name in text
-    active_channel_id = bool(expected_channel_id) and f"/channel/{expected_channel_id}" in driver.current_url
+    active_channel_id = bool(expected_channel_id) and is_studio_host and exact_channel_segment
     print("ACTIVE_EXPECTED_CHANNEL_NAME=", active_channel_name, flush=True)
     print("ACTIVE_EXPECTED_CHANNEL_ID=", active_channel_id, flush=True)
     if has_identity_verification_gate(text):
         raise RuntimeError("YouTube Studio identity verification is still visible; aborting upload")
+    if not is_studio_host:
+        raise RuntimeError(
+            f"Active browser URL is not studio.youtube.com ({parsed_url.geturl()!r}); aborting upload"
+        )
     if expected_channel_id and not active_channel_id:
         raise RuntimeError(
             f"Active Studio channel is not the expected channel "
@@ -307,14 +328,16 @@ def select_visibility(driver, visibility: str, timeout: int = 10) -> bool:
     if click_if_text(driver, config["labels"], timeout=timeout):
         time.sleep(1)
         radios = driver.find_elements(By.CSS_SELECTOR, radio_selector)
-        return not radios or radios[0].get_attribute("aria-checked") == "true"
+        return bool(radios) and radios[0].get_attribute("aria-checked") == "true"
 
     labels = driver.find_elements(By.XPATH, '//*[@id="radioLabel"]')
     print("VISIBILITY_LABELS=", [label.text for label in labels], flush=True)
     for label in labels:
         if any(option in label.text for option in config["labels"]):
             click_js(driver, label)
-            return True
+            time.sleep(1)
+            radios = driver.find_elements(By.CSS_SELECTOR, radio_selector)
+            return bool(radios) and radios[0].get_attribute("aria-checked") == "true"
     return False
 
 
@@ -391,14 +414,6 @@ def click_publish_or_done(
             ):
                 click_js(driver, button)
                 return True
-
-    if candidates:
-        try:
-            force_target = next((button for button in candidates if visible(button)), candidates[0])
-            click_js(driver, force_target)
-            return True
-        except Exception as exc:
-            print(f"{debug_label}_FORCE_CLICK_FAILED={type(exc).__name__}:{exc}", flush=True)
 
     print(
         f"{debug_label}_BUTTONS_DEBUG=",

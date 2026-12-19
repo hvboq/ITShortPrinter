@@ -24,5 +24,16 @@ Write-Host "Repo: $RepoRoot"
 Write-Host "Visibility: $env:SHORTS_JOB_VISIBILITY"
 Write-Host "Log: $LogPath"
 
-& $Python "scripts\run_two_hour_short_job.py" *>&1 | Tee-Object -FilePath $LogPath
-exit $LASTEXITCODE
+$previousErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $Python "scripts\run_two_hour_short_job.py" *>&1 | Tee-Object -FilePath $LogPath
+    $jobExit = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $previousErrorActionPreference
+}
+if ($null -eq $jobExit) {
+    exit $LASTEXITCODE
+}
+exit $jobExit

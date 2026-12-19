@@ -1,8 +1,38 @@
-import os
 import json
+import os
+import tempfile
 
 from typing import List
 from config import ROOT_DIR
+
+
+def _write_json_atomic(path: str, payload: dict) -> None:
+    """Serialize payload to JSON and atomically replace path via a unique sibling temp file."""
+    serialized = json.dumps(payload, indent=4, ensure_ascii=False)
+    target_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(target_dir, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_dir,
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(serialized)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 def get_cache_path() -> str:
     """
@@ -85,10 +115,7 @@ def get_accounts(provider: str) -> List[dict]:
 
     if not os.path.exists(cache_path):
         # Create the cache file
-        with open(cache_path, 'w', encoding='utf-8') as file:
-            json.dump({
-                "accounts": []
-            }, file, indent=4, ensure_ascii=False)
+        _write_json_atomic(cache_path, {"accounts": []})
 
     parsed = _read_json_dict(cache_path)
     accounts = parsed.get('accounts', [])
@@ -114,10 +141,7 @@ def add_account(provider: str, account: dict) -> None:
     accounts.append(account)
 
     # Write the new accounts to the cache
-    with open(cache_path, 'w', encoding='utf-8') as file:
-        json.dump({
-            "accounts": accounts
-        }, file, indent=4, ensure_ascii=False)
+    _write_json_atomic(cache_path, {"accounts": accounts})
 
 def remove_account(provider: str, account_id: str) -> None:
     """
@@ -143,10 +167,7 @@ def remove_account(provider: str, account_id: str) -> None:
     # Write the new accounts to the cache
     cache_path = get_provider_cache_path(provider)
 
-    with open(cache_path, 'w', encoding='utf-8') as file:
-        json.dump({
-            "accounts": accounts
-        }, file, indent=4, ensure_ascii=False)
+    _write_json_atomic(cache_path, {"accounts": accounts})
 
 def get_products() -> List[dict]:
     """
@@ -158,10 +179,7 @@ def get_products() -> List[dict]:
     os.makedirs(get_cache_path(), exist_ok=True)
     if not os.path.exists(get_afm_cache_path()):
         # Create the cache file
-        with open(get_afm_cache_path(), 'w', encoding='utf-8') as file:
-            json.dump({
-                "products": []
-            }, file, indent=4, ensure_ascii=False)
+        _write_json_atomic(get_afm_cache_path(), {"products": []})
 
     parsed = _read_json_dict(get_afm_cache_path())
     products = parsed.get("products", [])
@@ -184,10 +202,7 @@ def add_product(product: dict) -> None:
     products.append(product)
 
     # Write the new products to the cache
-    with open(get_afm_cache_path(), 'w', encoding='utf-8') as file:
-        json.dump({
-            "products": products
-        }, file, indent=4, ensure_ascii=False)
+    _write_json_atomic(get_afm_cache_path(), {"products": products})
     
 def get_results_cache_path() -> str:
     """
@@ -211,8 +226,7 @@ def _ensure_news_cache() -> None:
     cache_path = get_news_cache_path()
     os.makedirs(get_cache_path(), exist_ok=True)
     if not os.path.exists(cache_path):
-        with open(cache_path, 'w', encoding='utf-8') as file:
-            json.dump({"processed_urls": [], "latest_candidates": []}, file, indent=4)
+        _write_json_atomic(cache_path, {"processed_urls": [], "latest_candidates": []})
 
 def get_processed_news_urls() -> List[str]:
     """
@@ -229,7 +243,7 @@ def get_processed_news_urls() -> List[str]:
     if not isinstance(urls, list):
         return []
 
-    return [str(url).strip() for url in urls if str(url).strip()]
+    return [url.strip() for url in urls if isinstance(url, str) and url.strip()]
 
 def mark_news_processed(url: str) -> None:
     """
@@ -241,7 +255,9 @@ def mark_news_processed(url: str) -> None:
     Returns:
         None
     """
-    normalized_url = str(url).strip()
+    if not isinstance(url, str):
+        return
+    normalized_url = url.strip()
     if not normalized_url:
         return
 
@@ -249,17 +265,18 @@ def mark_news_processed(url: str) -> None:
 
     parsed = _read_json_dict(get_news_cache_path())
 
-    processed_urls = parsed.get("processed_urls", [])
-    if not isinstance(processed_urls, list):
+    raw_urls = parsed.get("processed_urls", [])
+    if not isinstance(raw_urls, list):
         processed_urls = []
+    else:
+        processed_urls = [u.strip() for u in raw_urls if isinstance(u, str) and u.strip()]
 
     if normalized_url not in processed_urls:
         processed_urls.append(normalized_url)
 
     parsed["processed_urls"] = processed_urls[-500:]
 
-    with open(get_news_cache_path(), 'w', encoding='utf-8') as file:
-        json.dump(parsed, file, indent=4, ensure_ascii=False)
+    _write_json_atomic(get_news_cache_path(), parsed)
 
 def save_latest_news_candidates(candidates: List[dict]) -> None:
     """
@@ -277,8 +294,7 @@ def save_latest_news_candidates(candidates: List[dict]) -> None:
 
     parsed["latest_candidates"] = candidates
 
-    with open(get_news_cache_path(), 'w', encoding='utf-8') as file:
-        json.dump(parsed, file, indent=4, ensure_ascii=False)
+    _write_json_atomic(get_news_cache_path(), parsed)
 
 def get_latest_news_candidates() -> List[dict]:
     """

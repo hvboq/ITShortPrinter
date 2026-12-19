@@ -9,7 +9,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from project_paths import project_root  # noqa: E402
+
+ROOT = project_root()
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -383,25 +389,71 @@ def _archive_fallback_candidates(
     return candidates
 
 
+def _archive_needs_review_keys() -> tuple[set[str], set[str], set[str]]:
+    if not ARCHIVE_DB.exists():
+        return set(), set(), set()
+
+    review_ids: set[str] = set()
+    review_urls: set[str] = set()
+    review_titles: set[str] = set()
+
+    con = sqlite3.connect(ARCHIVE_DB)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            """
+            SELECT id, url, canonical_url, title
+            FROM articles
+            WHERE shorts_video_status = 'needs_review'
+            """
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return set(), set(), set()
+    finally:
+        con.close()
+
+    for row in rows:
+        row_id = str(row["id"] or "").strip()
+        if row_id:
+            review_ids.add(row_id)
+        review_urls.update(
+            article_urls({"url": row["url"], "canonical_url": row["canonical_url"]})
+        )
+        title_norm = _norm(row["title"])
+        if title_norm:
+            review_titles.add(title_norm)
+    return review_ids, review_urls, review_titles
+
+
 def select_next_article(limit: int, topic: str = "") -> Any:
     articles = _collect_articles_for_topic(limit=limit, topic=topic)
     with file_lock(UPLOAD_HISTORY_LOCK):
         history = load_upload_history()
     used_urls, used_titles = _history_keys(history)
+    needs_review_ids, needs_review_urls, needs_review_titles = _archive_needs_review_keys()
 
     candidates = []
     seen = set()
     for article in articles:
-        if is_channel_scope_excluded(_article_to_dict(article)):
+        article_dict = _article_to_dict(article)
+        if is_channel_scope_excluded(article_dict):
             print(f"SKIP_CHANNEL_SCOPE|title={_article_get(article, 'title', '')}", flush=True)
             continue
         title = _norm(_article_get(article, "title", ""))
         url = _norm(_article_get(article, "url", ""))
+        article_id = str(_article_get(article, "id", "") or "").strip()
         key = url or title
         if not key or key in seen:
             continue
         seen.add(key)
-        reason = duplicate_reason(_article_to_dict(article), history)
+        if (
+            (article_id and article_id in needs_review_ids)
+            or bool(article_urls(article_dict) & needs_review_urls)
+            or (title and title in needs_review_titles)
+        ):
+            print(f"SKIP_ARCHIVE_NEEDS_REVIEW|title={_article_get(article, 'title', '')}", flush=True)
+            continue
+        reason = duplicate_reason(article_dict, history)
         if reason == "url" or (url and url in used_urls):
             print(f"SKIP_ALREADY_UPLOADED|match=url|title={_article_get(article, 'title', '')}", flush=True)
             continue

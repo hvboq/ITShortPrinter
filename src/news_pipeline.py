@@ -374,6 +374,13 @@ class NewsPipeline:
         info(f"Collected {len(articles)} news candidates from {source}.")
         return articles
 
+    @staticmethod
+    def _resolved_response_url(response, fallback_url: str) -> str:
+        final_url = getattr(response, "url", None)
+        if isinstance(final_url, str) and final_url.strip():
+            return final_url.strip()
+        return fallback_url
+
     def _fetch_rss_urls(
         self,
         rss_url: str,
@@ -382,6 +389,7 @@ class NewsPipeline:
     ) -> list[str]:
         response = self._get(rss_url, timeout=20)
         response.raise_for_status()
+        base_url = self._resolved_response_url(response, rss_url)
 
         root = ElementTree.fromstring(self._escape_unsupported_xml_entities(response.text))
         urls = []
@@ -393,7 +401,7 @@ class NewsPipeline:
             if not link:
                 link = self._atom_entry_link(item)
             if link:
-                link = urljoin(rss_url, link.strip())
+                link = urljoin(base_url, link.strip())
             if link and self._is_valid_candidate_url(source, link, allowed_domains):
                 urls.append(link)
         return urls
@@ -406,10 +414,11 @@ class NewsPipeline:
     ) -> list[str]:
         response = self._get(homepage_url, timeout=20)
         response.raise_for_status()
+        base_url = self._resolved_response_url(response, homepage_url)
 
         urls = []
         for href in self._extract_anchor_hrefs(response.text):
-            absolute_url = urljoin(homepage_url, href.strip())
+            absolute_url = urljoin(base_url, href.strip())
             if not self._is_valid_candidate_url(source, absolute_url, allowed_domains):
                 continue
             urls.append(absolute_url)
@@ -521,6 +530,7 @@ class NewsPipeline:
         response = self._get(url, timeout=20)
         response.raise_for_status()
         document = response.text
+        base_url = self._resolved_response_url(response, url)
 
         title = self._extract_title(document)
         published_at = self._extract_published_at(document, source)
@@ -528,7 +538,7 @@ class NewsPipeline:
         summary = self._extract_summary(document, content)
         image_url = self._extract_image_url(document)
         if image_url:
-            image_url = urljoin(url, image_url)
+            image_url = urljoin(base_url, image_url)
         category = self._extract_category(document, source)
 
         if not title or not content:
@@ -870,18 +880,25 @@ class NewsPipeline:
             if meta:
                 candidate_values.append(meta)
 
-        text_blob = self._html_to_text(document)
-        if source == "zdnet_korea":
-            match = re.search(r"입력\s*:\s*(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})", text_blob)
-            if match:
-                candidate_values.append(match.group(1))
-
         for value in candidate_values:
             parsed_value = self._parse_datetime(value)
             if parsed_value is not None:
                 return parsed_value.isoformat()
 
-        return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        if source == "zdnet_korea":
+            text_blob = self._html_to_text(document)
+            match = re.search(r"입력\s*:\s*(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})", text_blob)
+            if match:
+                try:
+                    raw_kst = re.sub(r"\s+", " ", match.group(1))
+                    kst_dt = datetime.strptime(raw_kst, "%Y/%m/%d %H:%M").replace(
+                        tzinfo=timezone(timedelta(hours=9))
+                    )
+                    return kst_dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+                except ValueError:
+                    pass
+
+        return ""
 
     def _extract_content(self, document: str, source: str) -> str:
         selectors = []
@@ -1512,36 +1529,38 @@ Content:
 
     def _extract_anchor_hrefs(self, document: str) -> list[str]:
         return [
-            html.unescape(match.group(1))
+            html.unescape(match.group(2))
             for match in re.finditer(
-                r"<a\b[^>]*href=['\"]([^'\"]+)['\"]",
+                r"""<a\b[^>]*?(?<![a-z0-9_-])href\s*=\s*(["'])((?:(?!\1).)+)\1""",
                 document,
-                flags=re.IGNORECASE,
+                flags=re.IGNORECASE | re.DOTALL,
             )
         ]
 
     def _extract_meta_content(self, document: str, attr_value: str, attr_name: str) -> str:
+        escaped_name = re.escape(attr_name)
+        escaped_value = re.escape(attr_value)
         pattern = (
-            r"<meta\b[^>]*"
-            + attr_name
-            + r"=['\"]"
-            + re.escape(attr_value)
-            + r"['\"][^>]*content=['\"]([^'\"]+)['\"][^>]*>"
+            r"<meta\b[^>]*?(?<![a-z0-9_-])"
+            + escaped_name
+            + r"""\s*=\s*(["'])"""
+            + escaped_value
+            + r"""\1[^>]*?(?<![a-z0-9_-])content\s*=\s*(["'])((?:(?!\2).)+)\2[^>]*>"""
         )
-        match = re.search(pattern, document, flags=re.IGNORECASE)
+        match = re.search(pattern, document, flags=re.IGNORECASE | re.DOTALL)
         if match:
-            return html.unescape(match.group(1))
+            return html.unescape(match.group(3))
 
         fallback_pattern = (
-            r"<meta\b[^>]*content=['\"]([^'\"]+)['\"][^>]*"
-            + attr_name
-            + r"=['\"]"
-            + re.escape(attr_value)
-            + r"['\"][^>]*>"
+            r"""<meta\b[^>]*?(?<![a-z0-9_-])content\s*=\s*(["'])((?:(?!\1).)+)\1[^>]*?(?<![a-z0-9_-])"""
+            + escaped_name
+            + r"""\s*=\s*(["'])"""
+            + escaped_value
+            + r"""\3[^>]*>"""
         )
-        match = re.search(fallback_pattern, document, flags=re.IGNORECASE)
+        match = re.search(fallback_pattern, document, flags=re.IGNORECASE | re.DOTALL)
         if match:
-            return html.unescape(match.group(1))
+            return html.unescape(match.group(2))
         return ""
 
     def _extract_first_tag_text(self, document: str, tag_name: str) -> str:
@@ -1556,13 +1575,13 @@ Content:
 
     def _extract_tag_attribute(self, document: str, tag_name: str, attribute: str) -> str:
         match = re.search(
-            rf"<{tag_name}\b[^>]*\b{attribute}=['\"]([^'\"]+)['\"]",
+            rf"""<{re.escape(tag_name)}\b[^>]*?(?<![a-z0-9_-]){re.escape(attribute)}\s*=\s*(["'])((?:(?!\1).)+)\1""",
             document,
             flags=re.IGNORECASE | re.DOTALL,
         )
         if not match:
             return ""
-        return html.unescape(match.group(1))
+        return html.unescape(match.group(2))
 
     def _extract_container(self, document: str, selector: tuple) -> str:
         if selector[0] == "tag":

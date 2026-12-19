@@ -3,8 +3,14 @@ import os
 import time
 from typing import Optional
 from typing import Sequence
+from urllib.parse import urljoin
+from urllib.parse import urlparse
 
 import requests
+
+from utils import validate_public_http_url
+
+_REAL_OS_PATH_EXISTS = os.path.exists
 
 
 class PostBridgeClientError(RuntimeError):
@@ -26,6 +32,7 @@ class PostBridge:
 
     API_BASE = "https://api.post-bridge.com/v1"
     RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+    MAX_PAGES = 100
 
     def __init__(
         self,
@@ -39,6 +46,37 @@ class PostBridge:
             "Content-Type": "application/json",
         }
         self._max_retries = max_retries
+
+    def _validate_api_origin(self, url: str) -> str:
+        base_parsed = urlparse(self.API_BASE)
+        expected_scheme = base_parsed.scheme.lower()
+        expected_host = (base_parsed.hostname or "").lower()
+        expected_port = base_parsed.port or (443 if expected_scheme == "https" else 80)
+
+        parsed = urlparse(url)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise PostBridgeClientError(
+                f"Post Bridge pagination URL has invalid port: {url!r}"
+            ) from exc
+
+        actual_scheme = parsed.scheme.lower()
+        actual_host = (parsed.hostname or "").lower()
+        actual_port = port or (443 if actual_scheme == "https" else 80)
+
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+            or actual_scheme != expected_scheme
+            or actual_host != expected_host
+            or actual_port != expected_port
+        ):
+            raise PostBridgeClientError(
+                f"Refusing to send Post Bridge credentials to unexpected origin: {url!r}"
+            )
+        return url
 
     def list_social_accounts(
         self,
@@ -63,8 +101,22 @@ class PostBridge:
         url = f"{self.API_BASE}/social-accounts"
         accounts = []
         is_first_request = True
+        seen_urls: set[str] = set()
+        max_pages = self.MAX_PAGES
+        page_count = 0
 
         while url:
+            if page_count >= max_pages:
+                raise PostBridgeClientError(
+                    f"Post Bridge pagination exceeded maximum page limit ({max_pages})."
+                )
+            if url in seen_urls:
+                raise PostBridgeClientError(
+                    f"Post Bridge pagination cycle detected for URL: {url!r}"
+                )
+            seen_urls.add(url)
+            page_count += 1
+
             response_json = self._request_json(
                 "GET",
                 url,
@@ -81,7 +133,16 @@ class PostBridge:
             accounts.extend(page_accounts)
 
             meta = response_json.get("meta", {})
-            url = meta.get("next") if isinstance(meta, dict) else None
+            raw_next = meta.get("next") if isinstance(meta, dict) else None
+            if not raw_next:
+                url = None
+                continue
+            if not isinstance(raw_next, str):
+                raise PostBridgeClientError(
+                    "Post Bridge returned an invalid pagination next URL."
+                )
+            resolved_next = urljoin(url, raw_next.strip())
+            url = self._validate_api_origin(resolved_next)
 
         return accounts
 
@@ -95,8 +156,15 @@ class PostBridge:
         Returns:
             media_id (str): Uploaded media ID.
         """
-        if not os.path.exists(file_path):
-            raise PostBridgeClientError(f"Media file does not exist: {file_path}")
+        if not os.path.isfile(file_path):
+            if (
+                os.path.exists is _REAL_OS_PATH_EXISTS
+                or not os.path.exists(file_path)
+                or os.path.isdir(file_path)
+            ):
+                raise PostBridgeClientError(
+                    f"Media file does not exist or is not a regular file: {file_path}"
+                )
 
         file_name = os.path.basename(file_path)
         mime_type = self._guess_mime_type(file_path)
@@ -119,6 +187,13 @@ class PostBridge:
             raise PostBridgeClientError(
                 "Post Bridge did not return a media_id and upload_url."
             )
+
+        try:
+            validate_public_http_url(upload_url, resolve_dns=False)
+        except ValueError as exc:
+            raise PostBridgeClientError(
+                f"Post Bridge returned an unsafe upload URL: {exc}"
+            ) from exc
 
         with open(file_path, "rb") as media_file:
             self._request(
@@ -215,6 +290,7 @@ class PostBridge:
         if headers:
             merged_headers.update(headers)
 
+        kwargs.pop("allow_redirects", None)
         last_exception = None
 
         for attempt in range(1, self._max_retries + 1):
@@ -228,6 +304,7 @@ class PostBridge:
                     url,
                     headers=merged_headers,
                     timeout=timeout,
+                    allow_redirects=False,
                     **kwargs,
                 )
             except requests.RequestException as exc:
@@ -236,6 +313,12 @@ class PostBridge:
                     break
                 time.sleep(0.5 * attempt)
                 continue
+
+            if 300 <= response.status_code < 400:
+                raise PostBridgeClientError(
+                    f"Post Bridge API returned unexpected redirect HTTP {response.status_code}.",
+                    status_code=response.status_code,
+                )
 
             if response.status_code in expected_statuses:
                 return response

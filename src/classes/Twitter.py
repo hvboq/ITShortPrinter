@@ -3,6 +3,7 @@ import sys
 import time
 import os
 import json
+import uuid
 
 from cache import *
 from config import *
@@ -91,7 +92,7 @@ class Twitter:
         print(colored(" => Posting to Twitter:", "blue"), post_content[:30] + "...")
         body = post_content
 
-        text_box = None
+        typed = False
         text_box_selectors = [
             (By.CSS_SELECTOR, "div[data-testid='tweetTextarea_0'][role='textbox']"),
             (By.XPATH, "//div[@data-testid='tweetTextarea_0']//div[@role='textbox']"),
@@ -103,17 +104,17 @@ class Twitter:
                 text_box = self.wait.until(EC.element_to_be_clickable(selector))
                 text_box.click()
                 text_box.send_keys(body)
+                typed = True
                 break
             except Exception:
                 continue
 
-        if text_box is None:
+        if not typed:
             raise RuntimeError(
                 "Could not find tweet text box. Ensure you are logged into X in this Firefox profile."
             )
 
-
-        post_button = None
+        clicked = False
         post_button_selectors = [
             (By.XPATH, "//button[@data-testid='tweetButtonInline']"),
             (By.XPATH, "//button[@data-testid='tweetButton']"),
@@ -124,11 +125,12 @@ class Twitter:
             try:
                 post_button = self.wait.until(EC.element_to_be_clickable(selector))
                 post_button.click()
+                clicked = True
                 break
             except Exception:
                 continue
 
-        if post_button is None:
+        if not clicked:
             raise RuntimeError("Could not find the Post button on X compose screen.")
 
         if verbose:
@@ -147,19 +149,23 @@ class Twitter:
         Returns:
             posts (List[dict]): The posts
         """
-        if not os.path.exists(get_twitter_cache_path()):
+        cache_path = get_twitter_cache_path()
+        cache_dir = os.path.dirname(cache_path)
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+        if not os.path.exists(cache_path):
             # Create the cache file
-            with open(get_twitter_cache_path(), "w") as file:
-                json.dump({"accounts": []}, file, indent=4)
+            with open(cache_path, "w", encoding="utf-8") as file:
+                json.dump({"accounts": []}, file, indent=4, ensure_ascii=False)
 
-        with open(get_twitter_cache_path(), "r") as file:
+        with open(cache_path, "r", encoding="utf-8") as file:
             parsed = json.load(file)
 
             # Find our account
-            accounts = parsed["accounts"]
+            accounts = parsed.get("accounts", [])
             for account in accounts:
-                if account["id"] == self.account_uuid:
-                    posts = account["posts"]
+                if account.get("id") == self.account_uuid:
+                    posts = account.get("posts")
 
                     if posts is None:
                         return []
@@ -179,21 +185,41 @@ class Twitter:
         Returns:
             None
         """
-        posts = self.get_posts()
-        posts.append(post)
+        # Ensure cache directory and file exist
+        self.get_posts()
+        cache_path = get_twitter_cache_path()
 
-        with open(get_twitter_cache_path(), "r") as file:
-            previous_json = json.loads(file.read())
+        with open(cache_path, "r", encoding="utf-8") as file:
+            previous_json = json.loads(file.read() or '{"accounts": []}')
 
-            # Find our account
-            accounts = previous_json["accounts"]
-            for account in accounts:
-                if account["id"] == self.account_uuid:
-                    account["posts"].append(post)
+        # Find our account
+        accounts = previous_json.get("accounts", [])
+        for account in accounts:
+            if account.get("id") == self.account_uuid:
+                if account.get("posts") is None:
+                    account["posts"] = []
+                account["posts"].append(post)
 
-            # Commit changes
-            with open(get_twitter_cache_path(), "w") as f:
-                f.write(json.dumps(previous_json))
+        # Commit changes atomically after the read handle is closed
+        temp_path = f"{cache_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(previous_json, f, ensure_ascii=False, indent=4)
+            os.replace(temp_path, cache_path)
+        except Exception:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+            raise
+
+    def quit(self) -> None:
+        """Quit the Firefox browser safely."""
+        if getattr(self, "browser", None) is not None:
+            browser = self.browser
+            self.browser = None
+            browser.quit()
 
     def generate_post(self) -> str:
         """

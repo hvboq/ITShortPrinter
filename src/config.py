@@ -1,5 +1,7 @@
-import os
+import copy
 import json
+import math
+import os
 
 try:
     from termcolor import colored
@@ -15,14 +17,14 @@ def get_config_path() -> str:
     return os.path.join(ROOT_DIR, "config.json")
 
 
-# Cache of the parsed config keyed by (path, mtime) so the dozens of getter
-# functions don't re-read and re-parse config.json on every single call. The
-# mtime check keeps live edits picked up without an explicit cache reset.
-_config_cache: tuple[str, float, dict] | None = None
+# Cache of the parsed config keyed by (path, (mtime_ns, size)) so the dozens of
+# getter functions don't re-read and re-parse config.json on every single call.
+# Checking both mtime_ns and size catches rapid same-tick edits too.
+_config_cache: tuple[str, tuple[int, int], dict] | None = None
 
 
 def load_config() -> dict:
-    """Load the project config file (cached, invalidated on file mtime change)."""
+    """Load the project config file (cached, invalidated on file mtime_ns/size change)."""
     global _config_cache
 
     config_path = get_config_path()
@@ -34,17 +36,18 @@ def load_config() -> dict:
             return {}
 
     try:
-        mtime = os.path.getmtime(config_path)
+        st = os.stat(config_path)
+        file_sig = (st.st_mtime_ns, st.st_size)
     except OSError:
-        mtime = -1.0
+        file_sig = (-1, -1)
 
     if (
         _config_cache is not None
         and _config_cache[0] == config_path
-        and _config_cache[1] == mtime
+        and _config_cache[1] == file_sig
     ):
-        # Return a copy so callers mutating the result can't corrupt the cache.
-        return dict(_config_cache[2])
+        # Return a deep copy so callers mutating nested dicts/lists can't corrupt the cache.
+        return copy.deepcopy(_config_cache[2])
 
     with open(config_path, "r", encoding="utf-8") as file:
         data = json.load(file)
@@ -52,8 +55,8 @@ def load_config() -> dict:
     if not isinstance(data, dict):
         data = {}
 
-    _config_cache = (config_path, mtime, data)
-    return dict(data)
+    _config_cache = (config_path, file_sig, data)
+    return copy.deepcopy(data)
 
 
 def get_config_value(key: str, default=None):
@@ -74,7 +77,9 @@ def load_env_file(path: str | None = None, override: bool = False) -> None:
                 continue
             key, value = line.split("=", 1)
             key = key.strip()
-            value = value.strip().strip('"').strip("'")
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
             if not key:
                 continue
             if override or key not in os.environ:
@@ -199,7 +204,10 @@ def get_text_provider() -> str:
     env_provider = get_env_var("TEXT_PROVIDER", "").strip()
     if env_provider:
         return env_provider.lower()
-    return str(load_config().get("text_provider", "ollama")).strip().lower()
+    raw = load_config().get("text_provider")
+    if raw is None:
+        return "ollama"
+    return str(raw).strip().lower() or "ollama"
 
 
 def get_hermes_model() -> str:
@@ -207,7 +215,10 @@ def get_hermes_model() -> str:
     env_model = get_env_var("HERMES_TEXT_MODEL", "").strip()
     if env_model:
         return env_model
-    return str(load_config().get("hermes_model", "gpt-5.6-sol")).strip() or "gpt-5.6-sol"
+    raw = load_config().get("hermes_model")
+    if raw is None:
+        return "gpt-5.6-sol"
+    return str(raw).strip() or "gpt-5.6-sol"
 
 
 def get_hermes_provider() -> str:
@@ -215,7 +226,10 @@ def get_hermes_provider() -> str:
     env_provider = get_env_var("HERMES_TEXT_PROVIDER", "").strip()
     if env_provider:
         return env_provider
-    return str(load_config().get("hermes_provider", "")).strip()
+    raw = load_config().get("hermes_provider")
+    if raw is None:
+        return ""
+    return str(raw).strip()
 
 
 def get_default_text_model() -> str:
@@ -320,7 +334,10 @@ def get_image_provider() -> str:
     if env_provider:
         return env_provider.lower()
 
-    return str(get_config_value("image_provider", "gemini")).lower()
+    raw = get_config_value("image_provider")
+    if raw is None:
+        return "gemini"
+    return str(raw).strip().lower() or "gemini"
 
 
 def get_max_image_prompts() -> int:
@@ -339,9 +356,13 @@ def get_max_image_prompts() -> int:
 
 def _coerce_float_config(key: str, default: float, minimum: float, maximum: float) -> float:
     value = get_config_value(key, default)
+    if isinstance(value, bool):
+        return default
     try:
         parsed = float(value)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
         return default
     return min(maximum, max(minimum, parsed))
 
@@ -373,7 +394,14 @@ def get_threads() -> int:
     Returns:
         threads (int): Amount of threads
     """
-    return int(load_config().get("threads", 2))
+    value = load_config().get("threads", 2)
+    if isinstance(value, bool):
+        return 2
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 2
+    return max(1, parsed)
     
 def get_zip_url() -> str:
     """
@@ -561,10 +589,14 @@ def get_script_sentence_length() -> int:
     Returns:
         length (int): Length of script's sentence
     """
-    config_json = load_config()
-    if config_json.get("script_sentence_length") is not None:
-        return config_json["script_sentence_length"]
-    return 6
+    value = load_config().get("script_sentence_length")
+    if value is None or isinstance(value, bool):
+        return 6
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 6
+    return max(1, parsed)
 
 def get_news_pipeline_config() -> dict:
     """
@@ -718,10 +750,16 @@ def get_youtube_feedback_config() -> dict:
         raw = {}
 
     def number(key: str, default: float) -> float:
+        raw_val = raw.get(key, default)
+        if isinstance(raw_val, bool):
+            return default
         try:
-            return float(raw.get(key, default))
+            parsed = float(raw_val)
         except (TypeError, ValueError):
             return default
+        if not math.isfinite(parsed):
+            return default
+        return parsed
 
     minimum_sample = max(2, min(100, int(number("minimum_sample", 5))))
     shrinkage = max(1.0, min(100.0, number("shrinkage", 10.0)))
@@ -783,9 +821,10 @@ def get_post_bridge_config() -> dict:
             except (TypeError, ValueError):
                 continue
 
-    api_key = str(raw_config.get("api_key", "")).strip()
+    raw_api_key = raw_config.get("api_key")
+    api_key = str(raw_api_key).strip() if raw_api_key is not None else ""
     if not api_key:
-        api_key = os.environ.get("POST_BRIDGE_API_KEY", "").strip()
+        api_key = get_env_var("POST_BRIDGE_API_KEY", "").strip()
 
     return {
         "enabled": bool(raw_config.get("enabled", defaults["enabled"])),

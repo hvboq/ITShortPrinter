@@ -155,10 +155,13 @@ def _load_manifest(manifest_path: Path) -> list[dict]:
     return selected
 
 
-def _quality_failed(item: dict) -> bool:
+def _quality_failed(item: dict, visibility: str = "unlisted") -> bool:
+    visibility_norm = (visibility or "unlisted").strip().lower()
     if item.get("placeholder_visuals_used") is True:
         return True
     if not _has_quality_fields(item):
+        if visibility_norm == "public":
+            return True
         return os.environ.get("ALLOW_UNREVIEWED_UPLOADS", "").strip().lower() not in {"1", "true", "yes"}
     if item.get("review_quality_pass", True) is not True:
         return True
@@ -240,7 +243,7 @@ def upload_manifest_with_api(
     print("UPLOAD_SOURCE_MANIFEST=", str(source_manifest), flush=True)
 
     channel_config = get_youtube_channel_config()
-    expected_channel_id = os.environ.get("EXPECTED_YOUTUBE_CHANNEL_ID", channel_config["id"])
+    expected_channel_id = os.environ.get("EXPECTED_YOUTUBE_CHANNEL_ID", "").strip() or channel_config["id"]
     if expected_channel_id:
         print("EXPECTED_YOUTUBE_CHANNEL_ID=", expected_channel_id, flush=True)
     if visibility == "public":
@@ -257,7 +260,7 @@ def upload_manifest_with_api(
         rank = item["rank"]
         raw_video_path = str(item.get("video_path") or "").strip()
         video_path = str(Path(raw_video_path).resolve()) if raw_video_path else ""
-        if _quality_failed(item):
+        if _quality_failed(item, visibility=visibility):
             result = _skip_quality_failed_result(item, video_path)
             results.append(result)
             _write_results(output_manifest, results)

@@ -26,6 +26,15 @@ def _run_async(coro):
         return executor.submit(asyncio.run, coro).result()
 
 
+class _FfmpegCalledProcessError(subprocess.CalledProcessError):
+    """CalledProcessError whose string representation includes the ffmpeg stderr tail."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        tail = (self.stderr or "").strip()[-500:]
+        return f"{base} stderr: {tail}" if tail else base
+
+
 def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
     """Convert provider audio output to a PCM WAV file using imageio-ffmpeg's bundled ffmpeg."""
     try:
@@ -35,29 +44,42 @@ def _convert_audio_to_wav(source_path: str, output_file: str) -> None:
     except Exception:
         ffmpeg = "ffmpeg"
 
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-i",
-            source_path,
-            "-ac",
-            "1",
-            "-ar",
-            str(KITTEN_SAMPLE_RATE),
-            "-acodec",
-            "pcm_s16le",
-            output_file,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    abs_source = os.path.abspath(os.fspath(source_path))
+    abs_output = os.path.abspath(os.fspath(output_file))
+    try:
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                abs_source,
+                "-ac",
+                "1",
+                "-ar",
+                str(KITTEN_SAMPLE_RATE),
+                "-acodec",
+                "pcm_s16le",
+                abs_output,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr_tail = (exc.stderr or "").strip()[-500:]
+        raise _FfmpegCalledProcessError(
+            exc.returncode,
+            exc.cmd,
+            output=exc.output,
+            stderr=stderr_tail,
+        ) from exc
 
 
 class TTS:
     def __init__(self) -> None:
-        self._provider = get_tts_provider().strip().lower()
+        self._provider = str(get_tts_provider() or "edge").strip().lower() or "edge"
         self._voice = get_tts_voice()
         self._model = None
 
@@ -70,7 +92,9 @@ class TTS:
                 f"Unsupported TTS provider '{self._provider}'. Expected 'kitten', 'edge', or 'silent'."
             )
 
-    def synthesize(self, text, output_file=os.path.join(ROOT_DIR, ".mp", "audio.wav")):
+    def synthesize(self, text, output_file=None):
+        if output_file is None:
+            output_file = os.path.join(ROOT_DIR, ".mp", "audio.wav")
         output_path = os.fspath(output_file)
         output_dir = os.path.dirname(output_path)
         if output_dir:
@@ -106,6 +130,10 @@ class TTS:
 
     def _synthesize_edge(self, text, output_file):
         """Generate Korean speech via Microsoft Edge TTS and convert it to WAV for MoviePy."""
+        cleaned_text = str(text or "").strip()
+        if not cleaned_text:
+            raise ValueError("Cannot synthesize empty text with Edge TTS.")
+
         try:
             import edge_tts
         except ImportError as exc:
@@ -122,8 +150,13 @@ class TTS:
             mp3_path = tmp.name
 
         try:
-            communicate = edge_tts.Communicate(str(text or ""), voice)
+            communicate = edge_tts.Communicate(cleaned_text, voice)
             _run_async(communicate.save(mp3_path))
+            mp3_file = Path(mp3_path)
+            if not mp3_file.is_file() or mp3_file.stat().st_size <= 0:
+                raise RuntimeError(
+                    f"Edge TTS did not produce audio output for voice '{voice}'."
+                )
             _convert_audio_to_wav(mp3_path, output_path)
         finally:
             Path(mp3_path).unlink(missing_ok=True)

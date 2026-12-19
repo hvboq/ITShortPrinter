@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+import re
 import subprocess
 
 try:
@@ -16,7 +18,9 @@ from config import get_hermes_model
 from config import get_hermes_provider
 from config import get_ollama_base_url
 from config import get_text_provider
+from utils import validate_public_http_url
 
+_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _selected_model: str | None = None
 
 
@@ -130,6 +134,19 @@ def _run_hermes_chat(prompt: str, model_name: str | None = None) -> str:
     return response
 
 
+def _validate_gemini_model_name(model_name: str | None) -> str:
+    """Normalize and validate a Gemini model identifier before URL interpolation."""
+    normalized = _normalize_gemini_model(model_name)
+    if (
+        not normalized
+        or ".." in normalized
+        or normalized.startswith(".")
+        or not _GEMINI_MODEL_RE.fullmatch(normalized)
+    ):
+        raise ValueError(f"Invalid Gemini model name: {model_name!r}")
+    return normalized
+
+
 def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
     """
     Generates text using the Google Generative Language API.
@@ -152,8 +169,9 @@ def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
         import requests as requests_module
         requests = requests_module
 
-    base_url = get_nanobanana2_api_base_url().rstrip("/")
-    normalized_model = _normalize_gemini_model(model_name)
+    raw_base_url = get_nanobanana2_api_base_url()
+    base_url = validate_public_http_url(raw_base_url, resolve_dns=False).rstrip("/")
+    normalized_model = _validate_gemini_model_name(model_name)
     endpoint = f"{base_url}/models/{normalized_model}:generateContent"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -167,32 +185,48 @@ def _generate_text_with_gemini(prompt: str, model_name: str) -> str:
         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
         json=payload,
         timeout=180,
+        allow_redirects=False,
     )
+    status_code = getattr(response, "status_code", None)
+    if isinstance(status_code, int) and 300 <= status_code < 400:
+        raise RuntimeError(
+            f"Refusing redirect response ({status_code}) from Gemini API"
+        )
     response.raise_for_status()
     body = response.json()
+    if not isinstance(body, dict):
+        raise RuntimeError(f"Gemini returned an unexpected JSON payload: {body!r}")
 
-    candidates = body.get("candidates") or []
+    candidates = body.get("candidates")
+    if not isinstance(candidates, list):
+        candidates = []
+
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
-        content = candidate.get("content") or {}
+        content = candidate.get("content")
         if not isinstance(content, dict):
             continue
-        parts = content.get("parts") or []
+        parts = content.get("parts")
+        if not isinstance(parts, list):
+            continue
         answer_texts = [
-            str(part.get("text", ""))
+            part["text"]
             for part in parts
             if isinstance(part, dict)
             and not part.get("thought")
-            and str(part.get("text", "")).strip()
+            and isinstance(part.get("text"), str)
+            and part["text"].strip()
         ]
         joined = "".join(answer_texts).strip()
         if joined:
             return joined
         fallback_texts = [
-            str(part.get("text", ""))
+            part["text"]
             for part in parts
-            if isinstance(part, dict) and str(part.get("text", "")).strip()
+            if isinstance(part, dict)
+            and isinstance(part.get("text"), str)
+            and part["text"].strip()
         ]
         fallback = "".join(fallback_texts).strip()
         if fallback:
@@ -230,5 +264,17 @@ def generate_text(prompt: str, model_name: str = None) -> str:
         model=model,
         messages=[{"role": "user", "content": prompt}],
     )
-
-    return response["message"]["content"].strip()
+    message = (
+        response.get("message")
+        if isinstance(response, Mapping)
+        else getattr(response, "message", None)
+    )
+    content = (
+        message.get("content")
+        if isinstance(message, Mapping)
+        else getattr(message, "content", None)
+    )
+    text = content.strip() if isinstance(content, str) else ""
+    if not text:
+        raise RuntimeError("Ollama returned an empty response.")
+    return text
