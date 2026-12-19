@@ -109,7 +109,9 @@ def get_channel_summary(youtube=None) -> dict[str, Any]:
     }
 
 
-def list_recent_upload_video_ids(youtube, uploads_playlist: str, max_results: int = 50) -> list[str]:
+def list_recent_upload_video_ids(youtube, uploads_playlist: str | None, max_results: int = 50) -> list[str]:
+    if not uploads_playlist:
+        return []
     ids: list[str] = []
     page_token = None
     while len(ids) < max_results:
@@ -182,6 +184,19 @@ def query_daily_analytics(analytics, start_date: date, end_date: date) -> list[d
     return [dict(zip(headers, row)) for row in response.get("rows", [])]
 
 
+_WORD_BOUNDARY_PATTERNS = {
+    token: re.compile(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])")
+    for token in ("ai", "api", "sdk", "cpu", "gpu", "hbm", "pc")
+}
+
+
+def _matches_topic_keyword(text: str, keyword: str) -> bool:
+    pattern = _WORD_BOUNDARY_PATTERNS.get(keyword)
+    if pattern is not None:
+        return bool(pattern.search(text))
+    return keyword in text
+
+
 def classify_topic(title: str, description: str = "") -> dict[str, Any]:
     text = f"{title} {description}".lower()
     rules = [
@@ -191,18 +206,16 @@ def classify_topic(title: str, description: str = "") -> dict[str, Any]:
         ("gaming/emulation", ["게임", "emulat", "ps2", "에뮬"]),
         ("ai/software", ["openai", "chatgpt", "ai", "인공지능", "소프트웨어"]),
     ]
-    matched = [label for label, keywords in rules if any(k in text for k in keywords)]
+    matched = [label for label, keywords in rules if any(_matches_topic_keyword(text, k) for k in keywords)]
     # IT한 하루 is intentionally about IT hardware plus AI industry. Treat AI stories
     # as in-scope when they are tied to chips/PC/GPU/supply-chain or consumer AI
     # services, and only warn on developer/research-only software topics.
     developer_only_terms = ["sdk", "framework", "api", "coding", "benchmark", "개발자", "프레임워크", "벤치마크", "코딩"]
-    has_developer_only_terms = any(k in text for k in developer_only_terms)
+    has_developer_only_terms = any(_matches_topic_keyword(text, k) for k in developer_only_terms)
     has_hardware_category = bool({"chip/pc/semiconductor", "smartphone/foldable", "wearable/accessory"}.intersection(matched))
-    has_consumer_ai = any(k in text for k in ["chatgpt", "gemini", "claude", "제미나이", "클로드", "음성", "검색", "앱"])
+    has_consumer_ai = any(_matches_topic_keyword(text, k) for k in ["chatgpt", "gemini", "claude", "제미나이", "클로드", "음성", "검색", "앱"])
     has_hardware_or_consumer_ai = has_hardware_category or has_consumer_ai
-    allowed_fit = not ("ai/software" in matched and has_developer_only_terms and not has_hardware_category)
-    if "ai/software" in matched and not has_hardware_or_consumer_ai and has_developer_only_terms:
-        allowed_fit = False
+    allowed_fit = not ("ai/software" in matched and has_developer_only_terms and not has_hardware_or_consumer_ai)
     return {
         "topic_categories": matched or ["other_hardware_or_it"],
         "fits_current_channel_scope": allowed_fit,
@@ -310,7 +323,12 @@ def collect_performance_report(days: int = 28, max_videos: int = 50) -> dict[str
         raise RuntimeError(f"Authorized channel mismatch: {channel}")
     end_date = date.today() - timedelta(days=1)
     start_date = end_date - timedelta(days=max(days - 1, 0))
-    video_ids = list_recent_upload_video_ids(youtube, channel["uploads_playlist"], max_results=max_videos)
+    uploads_playlist = channel.get("uploads_playlist")
+    video_ids = (
+        list_recent_upload_video_ids(youtube, uploads_playlist, max_results=max_videos)
+        if uploads_playlist
+        else []
+    )
     videos_raw = get_videos(youtube, video_ids)
     analytics_by_video = query_video_analytics(analytics, start_date, end_date)
     daily = query_daily_analytics(analytics, start_date, end_date)

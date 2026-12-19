@@ -3,13 +3,15 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from config import ROOT_DIR
 from config import get_font
@@ -129,15 +131,7 @@ def _should_prefix_subject(prompt: str, subject: str) -> bool:
 
 
 def _resize_cover(image: Image.Image, size: tuple[int, int]) -> Image.Image:
-    target_width, target_height = size
-    scale = max(target_width / image.width, target_height / image.height)
-    resized = image.resize(
-        (max(1, round(image.width * scale)), max(1, round(image.height * scale))),
-        RESAMPLE_LANCZOS,
-    )
-    left = max(0, (resized.width - target_width) // 2)
-    top = max(0, (resized.height - target_height) // 2)
-    return resized.crop((left, top, left + target_width, top + target_height))
+    return ImageOps.fit(image, size, method=RESAMPLE_LANCZOS)
 
 
 def _resize_contain(image: Image.Image, max_size: tuple[int, int]) -> Image.Image:
@@ -287,15 +281,17 @@ def download_image(image_url: str, images: list[str]) -> str | None:
     )
     response.raise_for_status()
 
-    image = Image.open(io.BytesIO(response.content)).convert("RGB")
-    if image.width < MIN_ARTICLE_IMAGE_WIDTH or image.height < MIN_ARTICLE_IMAGE_HEIGHT:
-        warning(
-            "Downloaded article image is too small for a Shorts lead visual; "
-            f"skipping it ({image.width}x{image.height})."
-        )
-        return None
-
-    image = compose_article_lead_visual(image)
+    with Image.open(io.BytesIO(response.content)) as raw_image:
+        if (
+            raw_image.width < MIN_ARTICLE_IMAGE_WIDTH
+            or raw_image.height < MIN_ARTICLE_IMAGE_HEIGHT
+        ):
+            warning(
+                "Downloaded article image is too small for a Shorts lead visual; "
+                f"skipping it ({raw_image.width}x{raw_image.height})."
+            )
+            return None
+        image = compose_article_lead_visual(raw_image.convert("RGB"))
     image_path = os.path.join(ROOT_DIR, ".mp", str(uuid4()) + ".png")
     os.makedirs(os.path.dirname(image_path), exist_ok=True)
     image.save(image_path)
@@ -330,23 +326,70 @@ def _persist_local_image(source: Path, images: list[str], provider_label: str) -
 
 
 def _is_link_or_junction(path: Path) -> bool:
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_flag:
+        try:
+            attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+            if attrs & reparse_flag:
+                return True
+        except OSError:
+            pass
+    return False
 
 
-def _hermes_allowed_image_roots() -> list[Path]:
-    """Return canonical directory roots permitted for Hermes-generated local images."""
+def _anchor_hermes_dir(raw_entry: str) -> Path:
+    candidate = Path(raw_entry)
+    if not candidate.is_absolute():
+        candidate = Path(ROOT_DIR) / candidate
+    return candidate
+
+
+def _is_unsafe_hermes_raw_path(raw_value: str | Path) -> bool:
+    """Reject URLs, UNC shares, drive-relative/root-relative paths, NULs, and '..' segments."""
+    raw = str(raw_value)
+    if not raw or "\x00" in raw:
+        return True
+    lowered = raw.lower()
+    if lowered.startswith(("http://", "https://", "file://", "http:\\", "https:\\", "file:\\")):
+        return True
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        return True
+
+    win_path = PureWindowsPath(raw)
+    if win_path.drive.startswith("\\\\"):
+        return True
+    if bool(win_path.drive) and not win_path.root:
+        return True
+    if (os.name == "nt" or sys.platform == "win32") and not win_path.drive and bool(win_path.root):
+        return True
+    if ".." in win_path.parts or ".." in Path(raw).parts:
+        return True
+    return False
+
+
+def _hermes_raw_allowed_image_roots() -> list[Path]:
     raw_roots: list[Path] = [
         Path(ROOT_DIR) / ".mp",
         Path(tempfile.gettempdir()),
     ]
     queue_dir_env = os.environ.get("HERMES_IMAGE_QUEUE_DIR", "").strip()
     if queue_dir_env:
-        raw_roots.append(Path(queue_dir_env))
+        raw_roots.append(_anchor_hermes_dir(queue_dir_env))
     extra_dirs = os.environ.get("HERMES_ALLOWED_IMAGE_DIRS", "")
     for entry in extra_dirs.split(os.pathsep):
         cleaned = entry.strip()
         if cleaned:
-            raw_roots.append(Path(cleaned))
+            raw_roots.append(_anchor_hermes_dir(cleaned))
+    return raw_roots
+
+
+def _hermes_allowed_image_roots() -> list[Path]:
+    """Return canonical directory roots permitted for Hermes-generated local images."""
+    raw_roots = _hermes_raw_allowed_image_roots()
 
     roots: list[Path] = []
     seen: set[Path] = set()
@@ -361,8 +404,15 @@ def _hermes_allowed_image_roots() -> list[Path]:
     return roots
 
 
+def _normalize_lexical_path(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+
+
 def _validate_hermes_cli_image_path(path: Path, allowed_roots: list[Path]) -> Path | None:
     """Validate that a candidate local image is not a symlink and stays within allowed_roots."""
+    if _is_unsafe_hermes_raw_path(path):
+        warning(f'Refusing unsafe Hermes CLI image path: "{path}"')
+        return None
     if _is_link_or_junction(path):
         warning(f'Refusing symlink/junction Hermes CLI image path: "{path}"')
         return None
@@ -379,15 +429,29 @@ def _validate_hermes_cli_image_path(path: Path, allowed_roots: list[Path]) -> Pa
         warning(f'Refusing Hermes CLI image path outside allowed directories: "{path}"')
         return None
 
+    lexical_allowed_roots = {
+        _normalize_lexical_path(root)
+        for root in (*_hermes_raw_allowed_image_roots(), *allowed_roots)
+    }
+
     for current in (path, *path.parents):
+        current_lexical = _normalize_lexical_path(current)
         try:
             current_resolved = current.resolve(strict=False)
         except OSError:
             return None
-        if current_resolved in matching_roots:
+        if current_resolved in matching_roots and current_lexical in lexical_allowed_roots:
             break
         if _is_link_or_junction(current):
             warning(f'Refusing Hermes CLI image path traversing symlink/junction "{current}": "{path}"')
+            return None
+
+    deepest_root = max(matching_roots, key=lambda root: len(root.parts))
+    walk_path = deepest_root
+    for part in resolved.relative_to(deepest_root).parts:
+        walk_path = walk_path / part
+        if _is_link_or_junction(walk_path):
+            warning(f'Refusing Hermes CLI image path traversing symlink/junction "{walk_path}": "{path}"')
             return None
 
     if not resolved.is_file() or _is_link_or_junction(resolved):
@@ -397,17 +461,60 @@ def _validate_hermes_cli_image_path(path: Path, allowed_roots: list[Path]) -> Pa
 
 def consume_hermes_queued_image(images: list[str]) -> str | None:
     """Move the next valid Hermes-generated queued image into .mp for MoviePy consumption."""
-    queue_dir = Path(os.environ.get(
-        "HERMES_IMAGE_QUEUE_DIR",
-        str(Path(ROOT_DIR) / ".mp" / "hermes_images" / "queue"),
-    ))
+    queue_dir_env = os.environ.get("HERMES_IMAGE_QUEUE_DIR", "").strip()
+    if queue_dir_env:
+        queue_dir = _anchor_hermes_dir(queue_dir_env)
+    else:
+        queue_dir = Path(ROOT_DIR) / ".mp" / "hermes_images" / "queue"
+
+    if _is_link_or_junction(queue_dir):
+        warning(f'Refusing unsafe Hermes queue directory: "{queue_dir}"')
+        return None
+
+    mp_raw = Path(ROOT_DIR) / ".mp"
+    try:
+        mp_resolved = mp_raw.resolve(strict=False)
+    except OSError:
+        mp_resolved = mp_raw
+
+    mp_lexical = _normalize_lexical_path(mp_raw)
+    queue_lexical = _normalize_lexical_path(queue_dir)
+    mp_lexical_path = Path(mp_lexical)
+    queue_lexical_path = Path(queue_lexical)
+    if queue_lexical_path != mp_lexical_path and queue_lexical_path.is_relative_to(mp_lexical_path):
+        walk = mp_raw
+        for part in queue_lexical_path.relative_to(mp_lexical_path).parts:
+            walk = walk / part
+            if _is_link_or_junction(walk):
+                warning(f'Refusing unsafe Hermes queue directory traversing symlink/junction "{walk}": "{queue_dir}"')
+                return None
+
     if not queue_dir.exists():
         return None
-    if _is_link_or_junction(queue_dir) or not queue_dir.is_dir():
+    if not queue_dir.is_dir():
         warning(f'Refusing unsafe Hermes queue directory: "{queue_dir}"')
         return None
 
     queue_root = queue_dir.resolve()
+    if queue_root != mp_resolved and queue_root.is_relative_to(mp_resolved):
+        mp_allowed_lexical = {mp_lexical, _normalize_lexical_path(mp_resolved)}
+        for current in (queue_dir, *queue_dir.parents):
+            try:
+                current_resolved = current.resolve(strict=False)
+            except OSError:
+                return None
+            if current_resolved == mp_resolved and _normalize_lexical_path(current) in mp_allowed_lexical:
+                break
+            if _is_link_or_junction(current):
+                warning(f'Refusing unsafe Hermes queue directory traversing symlink/junction "{current}": "{queue_dir}"')
+                return None
+        walk = mp_resolved
+        for part in queue_root.relative_to(mp_resolved).parts:
+            walk = walk / part
+            if _is_link_or_junction(walk):
+                warning(f'Refusing unsafe Hermes queue directory traversing symlink/junction "{walk}": "{queue_dir}"')
+                return None
+
     candidates = sorted(
         path for path in queue_dir.iterdir()
         if path.suffix.lower() in _HERMES_ALLOWED_IMAGE_EXTENSIONS
@@ -442,7 +549,10 @@ def consume_hermes_queued_image(images: list[str]) -> str | None:
         try:
             resolved_source.unlink()
         except OSError:
-            shutil.move(str(resolved_source), str(resolved_source.with_suffix(resolved_source.suffix + ".used")))
+            try:
+                shutil.move(str(resolved_source), str(resolved_source.with_suffix(resolved_source.suffix + ".used")))
+            except OSError as exc:
+                warning(f'Could not remove or rename consumed Hermes image "{resolved_source}": {exc}')
         return image_path
     return None
 
@@ -512,12 +622,7 @@ def generate_hermes_cli_image(prompt: str, images: list[str]) -> str | None:
     allowed_roots = _hermes_allowed_image_roots()
     for line in reversed(output.splitlines()):
         candidate = line.strip().strip('"').strip("'")
-        if (
-            not candidate
-            or "\x00" in candidate
-            or candidate.startswith("http://")
-            or candidate.startswith("https://")
-        ):
+        if _is_unsafe_hermes_raw_path(candidate):
             continue
         path = Path(candidate)
         if not path.is_absolute():

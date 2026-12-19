@@ -290,10 +290,10 @@ def prune_daily_top_articles(
             sql = """
                 WITH ranked AS (
                     SELECT id,
-                           date(COALESCE(NULLIF(fetched_at, ''), archived_at, published_at)) AS d,
+                           COALESCE(date(NULLIF(fetched_at, '')), date(archived_at), date(published_at)) AS d,
                            shorts_score,
                            ROW_NUMBER() OVER (
-                               PARTITION BY date(COALESCE(NULLIF(fetched_at, ''), archived_at, published_at))
+                               PARTITION BY COALESCE(date(NULLIF(fetched_at, '')), date(archived_at), date(published_at))
                                ORDER BY shorts_score DESC, id ASC
                            ) AS rn
                     FROM articles
@@ -319,7 +319,7 @@ def prune_daily_top_articles(
                 WITH ranked AS (
                     SELECT id,
                            ROW_NUMBER() OVER (
-                               PARTITION BY date(COALESCE(NULLIF(fetched_at, ''), archived_at, published_at))
+                               PARTITION BY COALESCE(date(NULLIF(fetched_at, '')), date(archived_at), date(published_at))
                                ORDER BY shorts_score DESC, id ASC
                            ) AS rn
                     FROM articles

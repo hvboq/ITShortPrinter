@@ -11,7 +11,7 @@ from classes.Tts import TTS
 from classes.YouTube import YouTube
 from classes.youtube_review import build_structure_quality_fields, extract_video_review_frame, review_archive_status
 from config import get_env_var, get_image_provider, get_nanobanana2_model, get_subtitle_max_chars, get_tts_provider
-from news.archive import mark_shorts_status
+from news.archive import init_archive, mark_shorts_status
 from project_paths import project_root
 
 ROOT = project_root()
@@ -57,18 +57,21 @@ def select_daily_articles(per_day: int = 2) -> list[dict]:
     per_date_counts: dict[str, int] = {}
     skipped_history = 0
 
+    init_archive(DB_PATH)
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
-    rows = con.execute(
-        """
-        SELECT id, date(fetched_at) AS archive_date, payload_json, title, url, canonical_url,
-               source_name, shorts_score
-        FROM articles
-        WHERE shorts_video_status = 'not_generated'
-        ORDER BY date(fetched_at), shorts_score DESC, id ASC
-        """
-    ).fetchall()
-    con.close()
+    try:
+        rows = con.execute(
+            """
+            SELECT id, date(fetched_at) AS archive_date, payload_json, title, url, canonical_url,
+                   source_name, shorts_score
+            FROM articles
+            WHERE shorts_video_status = 'not_generated'
+            ORDER BY date(fetched_at), shorts_score DESC, id ASC
+            """
+        ).fetchall()
+    finally:
+        con.close()
 
     for row in rows:
         archive_date = row['archive_date']

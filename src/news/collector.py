@@ -15,11 +15,18 @@ from .archive import (
 from .fetcher import fetch_rss
 from .ranker import (
     SOURCE_CONFIDENCE,
+    _ranking_key,
+    classify_audience_fit,
     classify_event,
+    content_id,
+    determine_shorts_angle,
+    extract_brands,
+    extract_technologies,
     is_channel_scope_excluded,
     is_speculative,
     rank_articles,
     strategy_priority_bonus,
+    topic_bucket,
 )
 from .sources import PHASE_1_SOURCES, PRODUCT_LAUNCH_SOURCES
 
@@ -39,8 +46,16 @@ def _advanced_article_to_ranked_dict(article) -> dict:
         base_score = 0
     text = f"{item.get('title', '')} {summary}".lower()
     source_tier = item.get("source_tier") or "news_secondary"
-    event_type = item.get("event_type") or classify_event({**item, "source_tier": source_tier}, text)
-    classification_record = {**item, "source_tier": source_tier, "event_type": event_type}
+    source_id = item.get("source_id") or item.get("source", "")
+    canonical_url = item.get("canonical_url") or item.get("url", "")
+    classification_input = {
+        **item,
+        "source_id": source_id,
+        "source_tier": source_tier,
+        "raw_excerpt": summary,
+    }
+    event_type = item.get("event_type") or classify_event(classification_input, text)
+    classification_record = {**classification_input, "event_type": event_type}
     speculative = is_speculative(classification_record)
     rumor_status = item.get("rumor_status") or ("rumor" if speculative else "confirmed")
     policy_bonus = strategy_priority_bonus(text, classification_record)
@@ -50,23 +65,32 @@ def _advanced_article_to_ranked_dict(article) -> dict:
     confidence = item.get("confidence")
     if confidence is None:
         confidence = SOURCE_CONFIDENCE.get(source_tier, 0.55)
-    return {
-        "source_id": item.get("source_id") or item.get("source", ""),
+    brands = item.get("brands") or extract_brands(text)
+    technologies = item.get("technologies") or extract_technologies(text)
+    audience_fit = item.get("audience_fit") or classify_audience_fit(text, technologies)
+    angle = item.get("shorts_angle") or determine_shorts_angle(
+        text, event_type, brands, technologies, audience_fit
+    )
+    bucket = item.get("topic_bucket") or topic_bucket(text, technologies, angle)
+    record = {
+        "source_id": source_id,
         "source_name": item.get("source_name") or item.get("source", ""),
         "source_tier": source_tier,
         "language": item.get("language", "unknown"),
         "title": item.get("title", ""),
         "url": item.get("url", ""),
-        "canonical_url": item.get("canonical_url") or item.get("url", ""),
+        "canonical_url": canonical_url,
+        "image_url": item.get("image_url") or "",
         "published_at": item.get("published_at"),
         "fetched_at": item.get("fetched_at", ""),
         "author": item.get("author"),
         "raw_excerpt": summary,
-        "brands": item.get("brands", []),
-        "technologies": item.get("technologies", []),
+        "brands": brands,
+        "technologies": technologies,
         "event_type": event_type,
         "confidence": confidence,
-        "audience_fit": item.get("audience_fit", ""),
+        "audience_fit": audience_fit,
+        "topic_bucket": bucket,
         "shorts_score": shorts_score,
         "strategy_priority_bonus": policy_bonus,
         "alert_allowed": shorts_score >= 75 and not speculative,
@@ -79,6 +103,8 @@ def _advanced_article_to_ranked_dict(article) -> dict:
             "reason": item.get("score_reason", ""),
         },
     }
+    record["id"] = item.get("id") or content_id(record)
+    return record
 
 
 def _filter_channel_scope(articles) -> list:
@@ -137,7 +163,7 @@ def rank_product_slot_articles(articles: list[dict]) -> list[dict]:
     return sorted(articles, key=priority)
 
 
-def _collect_ranked_news_from_pipeline(limit: int) -> list[dict]:
+def _collect_ranked_news_from_pipeline(limit: int | None = None) -> list[dict]:
     config = get_news_pipeline_config()
     if not config.get("enabled", False):
         return []
@@ -145,32 +171,24 @@ def _collect_ranked_news_from_pipeline(limit: int) -> list[dict]:
     from news_pipeline import NewsPipeline
 
     pipeline = NewsPipeline(config=config)
-    return _filter_channel_scope([
-        _advanced_article_to_ranked_dict(article)
-        for article in pipeline.collect_ranked_articles()
-    ])[:limit]
+    ranked = sorted(
+        _filter_channel_scope([
+            _advanced_article_to_ranked_dict(article)
+            for article in pipeline.collect_ranked_articles()
+        ]),
+        key=_ranking_key,
+    )
+    return ranked if limit is None else ranked[:limit]
 
 
-def collect_ranked_news(sources: list[dict] | None = None, limit: int = 20) -> list[dict]:
+def collect_ranked_news(sources: list[dict] | None = None, limit: int | None = 20) -> list[dict]:
     """Fetch configured sources and return newly collected/ranked tech-news candidates.
 
     Prefer the advanced news pipeline when enabled and no explicit source list is
-    provided. For the RSS fallback, check the persistent archive before saving
-    and ranking so previously collected URLs or titles are skipped.
+    provided. Check the persistent archive before saving and ranking so previously
+    collected URLs or titles are skipped, and archive the full ranked list before
+    applying `limit`.
     """
-    if sources is None:
-        try:
-            advanced_articles = _collect_ranked_news_from_pipeline(limit=limit)
-            if advanced_articles:
-                try:
-                    archive_articles(advanced_articles)
-                    prune_daily_top_articles(per_day_limit=50, keep_ties=True)
-                except Exception as exc:
-                    print(f"NEWS_ARCHIVE_ERROR={type(exc).__name__}:{exc}")
-                return advanced_articles
-        except Exception as exc:
-            warning(f"Advanced news pipeline failed; falling back to RSS: {exc}")
-
     try:
         archive_keys = existing_article_keys()
         existing_count = len(archive_keys.get("ids", set()))
@@ -179,6 +197,44 @@ def collect_ranked_news(sources: list[dict] | None = None, limit: int = 20) -> l
     except Exception as exc:
         print(f"NEWS_ARCHIVE_DEDUPE_LOAD_ERROR={type(exc).__name__}:{exc}")
         archive_keys = {"ids": set(), "urls": set(), "titles": set()}
+
+    if sources is None:
+        try:
+            advanced_articles = _collect_ranked_news_from_pipeline(limit=None)
+            if advanced_articles:
+                deduped_advanced = []
+                run_urls = set()
+                run_titles = set()
+                duplicate_count = 0
+                for article in advanced_articles:
+                    url_key = normalize_key(article.get("canonical_url") or article.get("url"))
+                    title_key = normalize_key(article.get("title"))
+                    if article_matches_existing_keys(article, archive_keys):
+                        duplicate_count += 1
+                        continue
+                    if (url_key and url_key in run_urls) or (title_key and title_key in run_titles):
+                        duplicate_count += 1
+                        continue
+                    if url_key:
+                        run_urls.add(url_key)
+                    if title_key:
+                        run_titles.add(title_key)
+                    deduped_advanced.append(article)
+                if duplicate_count:
+                    print(f"NEWS_ARCHIVE_SKIPPED_DUPLICATES={duplicate_count}")
+                if deduped_advanced:
+                    try:
+                        archived_count = archive_articles(deduped_advanced)
+                        if archived_count:
+                            print(f"NEWS_ARCHIVE_SAVED={archived_count}")
+                        pruned_count = prune_daily_top_articles(per_day_limit=50, keep_ties=True)
+                        if pruned_count:
+                            print(f"NEWS_ARCHIVE_PRUNED_BELOW_DAILY_TOP50={pruned_count}")
+                    except Exception as exc:
+                        print(f"NEWS_ARCHIVE_ERROR={type(exc).__name__}:{exc}")
+                return deduped_advanced if limit is None else deduped_advanced[:limit]
+        except Exception as exc:
+            warning(f"Advanced news pipeline failed; falling back to RSS: {exc}")
 
     all_articles = []
     run_urls = set()
@@ -223,19 +279,20 @@ def collect_ranked_news(sources: list[dict] | None = None, limit: int = 20) -> l
             print(f"NEWS_ARCHIVE_PRUNED_BELOW_DAILY_TOP50={pruned_count}")
     except Exception as exc:
         print(f"NEWS_ARCHIVE_ERROR={type(exc).__name__}:{exc}")
-    return ranked_articles[:limit]
+    return ranked_articles if limit is None else ranked_articles[:limit]
 
 
-def collect_product_launch_news(limit: int = 20) -> list[dict]:
+def collect_product_launch_news(limit: int | None = 20) -> list[dict]:
     """Collect only product-launch/new-release candidates for the 13:00 slot.
 
     This intentionally bypasses the optional broad advanced pipeline and uses
     launch-focused RSS/search feeds so the product cron job does not spend its
     candidate budget on market/context/component stories.
     """
-    return rank_product_slot_articles(
-        _filter_channel_scope(collect_ranked_news(sources=PRODUCT_LAUNCH_SOURCES, limit=limit))
+    ranked = rank_product_slot_articles(
+        _filter_channel_scope(collect_ranked_news(sources=PRODUCT_LAUNCH_SOURCES, limit=None))
     )
+    return ranked if limit is None else ranked[:limit]
 
 
 def get_top_news(sources: list[dict] | None = None) -> dict | None:

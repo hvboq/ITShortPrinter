@@ -1,29 +1,31 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
 # Script to generate & Upload a video to YT Shorts
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
 # Check which interpreter to use (python)
-if [ -x "$(command -v python3)" ]; then
-  PYTHON=python3
+if command -v python3 >/dev/null 2>&1; then
+  PYTHON="python3"
 else
-  PYTHON=python
+  PYTHON="python"
 fi
 
 # Read .mp/youtube.json file, loop through accounts array, get each id and print every id
-youtube_ids=$($PYTHON -c "import json; print('\n'.join([account['id'] for account in json.load(open('.mp/youtube.json'))['accounts']]))")
+youtube_ids="$("$PYTHON" -c "import json; print('\n'.join([str(account['id']) for account in json.load(open('.mp/youtube.json', encoding='utf-8'))['accounts']]))")"
 
 echo "What account do you want to upload the video to?"
 
 # Print the ids
-for id in $youtube_ids; do
-  echo $id
-done
+printf '%s\n' "$youtube_ids"
 
 # Ask for the id
-read -p "Enter the id: " id
+read -r -p "Enter the id: " id
 
-# Check if the id is in the list
-if [[ " ${youtube_ids[@]} " =~ " ${id} " ]]; then
+# Check if the id is in the list (line-exact match)
+if [[ -n "$id" ]] && grep -Fxq -- "$id" <<< "$youtube_ids"; then
   echo "ID found"
 else
   echo "ID not found"
@@ -31,4 +33,4 @@ else
 fi
 
 # Run python script
-$PYTHON src/cron.py youtube $id
+"$PYTHON" src/cron.py youtube "$id"

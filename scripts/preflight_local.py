@@ -29,6 +29,10 @@ from config import (  # noqa: E402
     get_text_provider,
     load_env_file,
 )
+from utils import validate_http_url, validate_public_http_url  # noqa: E402
+
+MAX_PREFLIGHT_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
+_STREAM_CHUNK_SIZE = 64 * 1024
 
 
 def ok(msg: str) -> None:
@@ -43,13 +47,68 @@ def fail(msg: str) -> None:
     print(f"[FAIL] {msg}")
 
 
-def check_url(url: str, timeout: int = 3) -> Tuple[bool, str]:
+def _fetch_bounded_response(
+    url: str,
+    timeout: int = 3,
+    *,
+    allow_private: bool = False,
+    max_bytes: int = MAX_PREFLIGHT_RESPONSE_BYTES,
+) -> Tuple[int, bytes]:
+    if requests is None:
+        raise RuntimeError("requests is not installed")
+
+    if allow_private:
+        validate_http_url(url)
+    else:
+        validate_public_http_url(url, resolve_dns=False)
+
+    response = requests.get(
+        url,
+        timeout=timeout,
+        allow_redirects=False,
+        stream=True,
+    )
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=_STREAM_CHUNK_SIZE):
+            if not chunk:
+                continue
+            chunk_bytes = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+            total += len(chunk_bytes)
+            if total > max_bytes:
+                raise ValueError(
+                    f"Response body exceeded maximum allowed size of {max_bytes} bytes"
+                )
+            chunks.append(chunk_bytes)
+        return int(response.status_code), b"".join(chunks)
+    finally:
+        close_fn = getattr(response, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
+def check_url(
+    url: str,
+    timeout: int = 3,
+    *,
+    allow_private: bool = False,
+    max_bytes: int = MAX_PREFLIGHT_RESPONSE_BYTES,
+) -> Tuple[bool, str]:
     if requests is None:
         return False, "requests is not installed"
 
     try:
-        response = requests.get(url, timeout=timeout)
-        return True, f"HTTP {response.status_code}"
+        status_code, _body = _fetch_bounded_response(
+            url,
+            timeout=timeout,
+            allow_private=allow_private,
+            max_bytes=max_bytes,
+        )
+        return True, f"HTTP {status_code}"
     except Exception as exc:
         return False, str(exc)
 
@@ -74,7 +133,11 @@ def main() -> int:
     configured_text_model = str(get_ollama_model()).strip()
     hermes_model = get_hermes_model()
     hermes_provider = get_hermes_provider()
-    using_gemini_text = configured_text_model.lower().startswith("gemini")
+    api_key = get_nanobanana2_api_key()
+    using_gemini_text = (
+        text_provider == "gemini"
+        or configured_text_model.lower().startswith("gemini")
+    )
 
     ok(f"stt_provider={stt_provider}")
 
@@ -120,27 +183,36 @@ def main() -> int:
             fail(f"Hermes text provider selected but Hermes CLI could not run: {exc}")
             failures += 1
     elif using_gemini_text:
-        ok(f"text model uses Google Gemini: {configured_text_model}")
-    else:
-        base = get_ollama_base_url().rstrip("/")
-        reachable, detail = check_url(f"{base}/api/tags")
-        if not reachable:
-            fail(f"Ollama is not reachable at {base}: {detail}")
+        if not str(api_key or "").strip():
+            fail("Gemini text provider selected but GEMINI_API_KEY / GOOGLE_API_KEY is empty")
             failures += 1
         else:
-            ok(f"Ollama reachable at {base}")
+            ok(f"text model uses Google Gemini: {configured_text_model}")
+    else:
+        base = get_ollama_base_url().rstrip("/")
+        tags_url = f"{base}/api/tags"
+        try:
+            status_code, body = _fetch_bounded_response(
+                tags_url,
+                timeout=5,
+                allow_private=True,
+                max_bytes=MAX_PREFLIGHT_RESPONSE_BYTES,
+            )
+            ok(f"Ollama reachable at {base} (HTTP {status_code})")
             try:
-                tags = requests.get(f"{base}/api/tags", timeout=5).json()
-                models = [m.get("name") for m in tags.get("models", [])]
+                tags = json.loads(body.decode("utf-8", errors="replace"))
+                models = [m.get("name") for m in tags.get("models", []) if isinstance(m, dict) and m.get("name")]
                 if models:
                     ok(f"Ollama models available: {', '.join(models[:10])}")
                 else:
                     warn("No models found on Ollama. Pull a model first (e.g. 'ollama pull llama3.2:3b').")
             except Exception as exc:
                 warn(f"Could not validate Ollama model list: {exc}")
+        except Exception as exc:
+            fail(f"Ollama is not reachable at {base}: {exc}")
+            failures += 1
 
     # Nano Banana 2 (image generation)
-    api_key = get_nanobanana2_api_key()
     nb2_base = get_nanobanana2_api_base_url().rstrip("/")
     if image_provider == "hermes":
         ok("Hermes image provider selected; Gemini image API key is not required")
@@ -155,7 +227,7 @@ def main() -> int:
     if image_provider in {"hermes", "placeholder"}:
         ok(f"Skipping Nano Banana 2 reachability check for {image_provider} image provider")
     else:
-        reachable, detail = check_url(nb2_base, timeout=8)
+        reachable, detail = check_url(nb2_base, timeout=8, allow_private=False)
         if not reachable:
             warn(f"Nano Banana 2 base URL could not be reached: {detail}")
         else:

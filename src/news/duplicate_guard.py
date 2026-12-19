@@ -100,15 +100,15 @@ _TOPIC_STOPWORDS = {
     "새", "신제품", "시작", "개시", "출시", "공개", "발표", "국내", "한국",
 }
 _CANONICAL_SUBSTITUTIONS = (
-    (r"(?:에스케이|sk)[\s-]*하이닉스", "skhynix"),
-    (r"sk[\s-]+hynix", "skhynix"),
-    (r"삼성(?:전자)?", "samsung"),
-    (r"애플", "apple"),
-    (r"엔비디아", "nvidia"),
-    (r"에이엠디", "amd"),
-    (r"아이폰\s*(\d+)", r"iphone \1"),
-    (r"갤럭시", "galaxy"),
-    (r"라이젠", "ryzen"),
+    (r"(?:에스케이|sk)[\s-]*하이닉스", " skhynix "),
+    (r"sk[\s-]+hynix", " skhynix "),
+    (r"삼성(?:전자)?", " samsung "),
+    (r"애플", " apple "),
+    (r"엔비디아", " nvidia "),
+    (r"에이엠디", " amd "),
+    (r"아이폰\s*(\d+[a-z0-9]*)", r" iphone \1 "),
+    (r"갤럭시", " galaxy "),
+    (r"라이젠", " ryzen "),
     (r"사전\s*예약|예약\s*판매|pre[\s-]*orders?", " preorderevent "),
     (r"대량\s*생산|양산|mass[\s-]*production", " massproductionevent "),
     (r"리뷰|reviews?", " reviewevent "),
@@ -119,7 +119,8 @@ _SUPPLIER_BRAND_TOKENS = {"skhynix", "samsung", "amd", "intel", "qualcomm"}
 _EVENT_TOKENS = {"preorderevent", "massproductionevent", "reviewevent", "launchevent"}
 _MODEL_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:hbm\s*\d+[a-z0-9]*|rtx\s*\d+[a-z0-9]*|gtx\s*\d+[a-z0-9]*|"
-    r"iphone\s*\d+[a-z0-9]*|galaxy\s*[sz]\s*\d+[a-z0-9]*|[sz]\s*\d{2}[a-z0-9]*|"
+    r"iphone\s*\d+[a-z0-9]*|(?:galaxy\s*)?(?:z\s*)?(?:fold|flip)\s*\d+[a-z0-9]*|"
+    r"galaxy\s*[sz]\s*\d+[a-z0-9]*|[sz]\s*\d{2}[a-z0-9]*|"
     r"ryzen(?:\s*\d+)?\s*\d{4,5}[a-z0-9]*|\d{4,5}x3d|core\s*ultra\s*\d+[a-z0-9]*|"
     r"m\s*\d+[a-z0-9]*)(?![a-z0-9])",
     re.IGNORECASE,
@@ -133,9 +134,19 @@ def _canonical_semantic_text(title: str) -> str:
     return " ".join(text.split())
 
 
+def _canonicalize_model_id(raw_match: str) -> str:
+    value = raw_match.casefold().strip()
+    value = re.sub(r"^ryzen(?:\s*\d+)?\s+(?=\d{4,5})", "", value)
+    compact = re.sub(r"\s+", "", value)
+    compact = re.sub(r"^ryzen(?:[3579](?=\d{4,5}))?", "", compact)
+    compact = re.sub(r"^galaxy", "", compact)
+    compact = re.sub(r"^z(?=(?:fold|flip)\d)", "", compact)
+    return compact
+
+
 def _model_identifiers(title: str) -> set[str]:
     canonical = _canonical_semantic_text(title)
-    return {re.sub(r"\s+", "", match.casefold()) for match in _MODEL_PATTERN.findall(canonical)}
+    return {_canonicalize_model_id(match) for match in _MODEL_PATTERN.findall(canonical)}
 
 
 def _topic_tokens(title: str) -> set[str]:
@@ -310,7 +321,20 @@ def file_lock(lock_path: Path, stale_seconds: int = _LOCK_STALE_SECONDS):
                         }
                     ).encode("utf-8"),
                 )
-            finally:
+            except Exception:
+                os.close(fd)
+                for attempt in range(8):
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                        break
+                    except PermissionError:
+                        if attempt == 7:
+                            break
+                        time.sleep(0.01 * (attempt + 1))
+                    except OSError:
+                        break
+                raise
+            else:
                 os.close(fd)
             break
         except FileExistsError:
@@ -349,7 +373,13 @@ def file_lock(lock_path: Path, stale_seconds: int = _LOCK_STALE_SECONDS):
         except (FileNotFoundError, OSError, json.JSONDecodeError):
             lock_data = None
         if isinstance(lock_data, dict) and lock_data.get("owner_token") == owner_token:
-            try:
-                lock_path.unlink()
-            except FileNotFoundError:
-                pass
+            for attempt in range(8):
+                try:
+                    lock_path.unlink()
+                    break
+                except FileNotFoundError:
+                    break
+                except PermissionError:
+                    if attempt == 7:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))

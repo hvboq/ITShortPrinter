@@ -14,6 +14,7 @@ from config import get_youtube_channel_config  # noqa: E402
 from youtube_api.auth import (  # noqa: E402
     CLIENT_SECRET_PATH,
     DEFAULT_SCOPES,
+    TOKEN_PATH,
     get_credentials,
     print_token_status,
     youtube_data_service,
@@ -55,12 +56,15 @@ def main() -> int:
     expected_channel_id = channel_config["id"]
     expected_channel_name = channel_config["name"]
     if expected_channel_id and expected_channel_id not in active_ids:
+        try:
+            TOKEN_PATH.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"\nWARNING: Could not remove mismatched token at {TOKEN_PATH}: {exc}")
         print(
             "\nWARNING: OAuth succeeded, but the authorized channel does not match "
             f"the configured channel ({expected_channel_id})."
         )
-        print("If this is the wrong Google/brand channel, delete the token and rerun OAuth:")
-        print("  rm -f secrets/youtube_oauth_token.json")
+        print(f"Removed mismatched OAuth token ({TOKEN_PATH}). Re-run OAuth with the right channel.")
         return 3
 
     if expected_channel_id:

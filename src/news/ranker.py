@@ -144,9 +144,9 @@ HARD_EXCLUSION_TERMS = [
     "etf trading", "etf investing", "bond investing", "bond investment", "insurance",
     "금융", "금융 상품", "금융상품", "은행", "대출", "금리", "신용카드", "체크카드", "제휴카드", "제휴 카드",
     "삼성카드", "롯데카드", "현대카드", "카드 결제", "카드 혜택", "카드 발급", "결제 카드",
-    "주식", "주가", "증권", "채권", "투자 서비스", "투자 플랫폼", "투자 앱", "투자 상품", "트레이딩", "자산운용", "할부 금융",
+    "주식", "증권", "채권", "투자 서비스", "투자 플랫폼", "투자 앱", "투자 상품", "트레이딩", "자산운용", "할부 금융",
     "real estate", "home sale", "housing market", "property listing", "property development", "realtor", "mortgage rate",
-    "부동산", "아파트 분양", "주택 매매", "오피스텔", "상가", "재개발", "전세", "월세",
+    "부동산", "아파트 분양", "주택 매매", "오피스텔", "재개발", "월세",
     "food", "restaurant", "recipe", "food review", "cooking", "맛집", "레시피", "요리", "신메뉴", "음식",
     "푸드", "식품", "외식", "디저트", "김밥",
 ]
@@ -266,10 +266,31 @@ def _contains_any(text: str, terms: Iterable[str]) -> bool:
     return any(term.lower() in text for term in terms)
 
 
+_CALENDAR_MAY_RE = re.compile(
+    r"\bMay\s+\d{1,2}(?:st|nd|rd|th)?\b"
+    r"|\bMay\s+20\d{2}\b"
+    r"|\b\d{1,2}\s+May\b"
+    r"|(?i:\b(?:in|on|by|from|until|since|early|mid|late|this|next|last))\s+May\b"
+)
+_CONTEXT_HARD_EXCLUSION_RE = re.compile(
+    r"(?<!전)전세(?!계)|(?<![가예인향])상가(?!격|능)|(?<!외)주가(?!공)"
+)
+
+
+def _raw_speculation_text(article_or_text: dict | str) -> str:
+    if isinstance(article_or_text, dict):
+        return " ".join(
+            str(article_or_text.get(key, "") or "")
+            for key in ("title", "raw_excerpt", "summary")
+        )
+    return str(article_or_text or "")
+
+
 def is_speculative(article_or_text: dict | str, *, allow_structured_confirmation: bool = True) -> bool:
     """Apply the shared speculation policy to text or a structured article."""
     article = article_or_text if isinstance(article_or_text, dict) else {}
-    text = _text(article) if article else str(article_or_text or "").lower()
+    raw_text = _raw_speculation_text(article_or_text)
+    text = _CALENDAR_MAY_RE.sub(" ", raw_text).lower()
     status = str(article.get("rumor_status") or "").lower()
     event_type = str(article.get("event_type") or "").lower()
     source_tier = str(article.get("source_tier") or "").lower()
@@ -310,10 +331,12 @@ def is_channel_scope_excluded(article_or_text: dict | str) -> bool:
     # forms cannot bypass the same exclusions as their spaced equivalents.
     normalized_text = re.sub(r"[^0-9a-z가-힣]+", " ", text).strip()
     finance_text = normalized_text.replace("주식회사", "")
-    finance_text = re.sub(r"그래픽\s*카드사", "그래픽카드회사", finance_text)
+    finance_text = re.sub(r"(그래픽|메모리|가속|네트워크)\s*카드사", r"\1카드회사", finance_text)
     if _contains_any(finance_text, HARD_EXCLUSION_TERMS):
         return True
     if re.search(r"(?<!그래픽)(?<!메모리)(?<!가속)(?<!네트워크)카드사", finance_text):
+        return True
+    if _CONTEXT_HARD_EXCLUSION_RE.search(finance_text):
         return True
     # Real-estate headlines often insert project/technology wording between the
     # property type and sale term (for example, "아파트 AI 분양").
@@ -339,7 +362,12 @@ def extract_technologies(text: str) -> list[str]:
 
 def classify_event(article: dict, text: str) -> str:
     tier = article.get("source_tier", "news_secondary")
-    if tier == "rumor_leak" or is_speculative({**article, "title": text, "raw_excerpt": ""}):
+    speculative_target = (
+        article
+        if any(article.get(key) for key in ("title", "raw_excerpt", "summary"))
+        else {**article, "title": text, "raw_excerpt": ""}
+    )
+    if tier == "rumor_leak" or is_speculative(speculative_target):
         return "rumor_leak"
     if _contains_any(text, CERTIFICATION_TERMS):
         return "certification"
@@ -529,9 +557,10 @@ def quirky_overtech_bonus(text: str, event_type: str) -> int:
 
     Capped so a single story doesn't dominate the entire queue.
     """
-    text = text.lower() if text else ""
-    if is_speculative({"title": text, "event_type": event_type}):
+    raw_text = text or ""
+    if is_speculative({"title": raw_text, "event_type": event_type}):
         return 0
+    text = raw_text.lower()
     if not _contains_any(text, QUIRKY_OVERTECH_TERMS):
         return 0
     bonus = 8
@@ -802,6 +831,8 @@ def _ranking_key(item: dict) -> tuple[int, int]:
 
 def select_portfolio_articles(articles: Iterable[dict], count: int = 5) -> list[dict]:
     """Select a diversified Shorts batch instead of simply taking the top N."""
+    if count <= 0:
+        return []
     ranked = sorted(articles, key=_ranking_key)
     if count == 1:
         return ranked[:1]
@@ -825,15 +856,22 @@ def select_portfolio_articles(articles: Iterable[dict], count: int = 5) -> list[
         selected_ids.add(key)
         return len(selected) >= count
 
+    confirmed = [item for item in ranked if not is_speculative(item)]
+    speculative = [item for item in ranked if is_speculative(item)]
+
     for bucket in preferred_buckets:
-        for item in ranked:
-            if item.get("topic_bucket") == bucket and add(item):
-                return selected
+        for item in confirmed:
             if item.get("topic_bucket") == bucket:
+                if add(item):
+                    return selected
                 break
-    for item in ranked:
+    for item in confirmed:
         if add(item):
             return selected
+    if len(selected) < count:
+        for item in speculative:
+            if add(item):
+                return selected
     return selected
 
 
@@ -872,7 +910,8 @@ def score_article(article: dict) -> dict:
     learned_bonus = learned_performance_weight_bonus(bucket, audience_fit, angle)
     retention_penalty = low_retention_format_penalty(text)
     enterprise_penalty = enterprise_product_penalty(text, event_type, technologies)
-    quirky_bonus = quirky_overtech_bonus(text, event_type)
+    raw_text = f"{article.get('title', '')} {article.get('raw_excerpt', '')}"
+    quirky_bonus = quirky_overtech_bonus(raw_text, event_type)
     unconfirmed_penalty = rumor_penalty(event_type, source_tier)
     evidence_bonus, evidence_reasons = engagement_evidence_bonus(text, event_type, source_tier)
     policy_bonus = strategy_priority_bonus(text, article)
