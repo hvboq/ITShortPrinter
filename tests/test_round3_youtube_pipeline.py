@@ -124,6 +124,9 @@ class YouTubeVisualsRound3Tests(unittest.TestCase):
                 "HTTP://example.com/a.png",
                 "Https://example.com/a.png",
                 "FILE:///C:/temp/a.png",
+                "HTTP:/example.com/a.png",
+                "Https:/example.com/a.png",
+                "FILE:/C:/temp/a.png",
                 str(root_path / ".mp" / "sym" / ".." / "img.png"),
                 r"sub\..\img.png",
             ]

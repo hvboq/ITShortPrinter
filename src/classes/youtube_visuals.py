@@ -354,7 +354,7 @@ def _is_unsafe_hermes_raw_path(raw_value: str | Path) -> bool:
     if not raw or "\x00" in raw:
         return True
     lowered = raw.lower()
-    if lowered.startswith(("http://", "https://", "file://", "http:\\", "https:\\", "file:\\")):
+    if lowered.startswith(("http:/", "https:/", "file:/", "http:\\", "https:\\", "file:\\")):
         return True
     if raw.startswith("\\\\") or raw.startswith("//"):
         return True
